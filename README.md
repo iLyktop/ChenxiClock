@@ -1,0 +1,61 @@
+# 晨夕时钟 (ChenxiClock)
+
+一个轻量、纯净的 **Android / Windows 原生桌面时钟**，零 WebView / 零运行库依赖，开箱即用。
+
+> 由 [iLyk.top](https://www.iLyk.top) 开发制作 · `www.iLyk.top`
+
+---
+
+## 直接下载（Release v2.1.1）
+
+| 平台 | 下载链接 | 说明 |
+| --- | --- | --- |
+| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.1.1/ChenxiClock_Native.apk) | 纯原生 Java（约 73 KB），支持 Android 7.0+（含安卓 9） |
+| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.1.1/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 293 KB），支持 Win 7/8/10/11 |
+
+👉 查看全部版本：[GitHub Releases](https://github.com/iLyktop/ChenxiClock/releases)
+
+---
+
+## 功能特性
+
+- **大字号等宽桌面时钟**：支持横竖屏 / 任意窗口比例自动缩放，带 60 秒细线进度条。
+- **纯黑 OLED 省电模式**：`#000000` 纯黑背景、高对比暖白数字（`#E2DDD3`），每分钟防烧屏微位移，**不强行接管手机系统亮度**。
+- **自适应自动夜间**：可选 `06:00–19:00` 宣纸晨光，夜间自动切换「暮色琥珀」或「纯黑省电」。
+- **内置番茄钟**：支持 25 / 45 / 15 分钟专注与 5 分钟休息，暂停/继续，结束震动或提示音提醒。
+- **Android 专属**：内置离线农历（ICU `ChineseCalendar`）、Open-Meteo 实时天气与城市切换、Hitokoto 每日一言、电量与充电状态显示、屏幕常亮与沉浸式全屏。
+- **Windows 专属**：一键无边框全屏（双击 / `F11` / `F`，`Esc` 退出）、窗口置顶（`T`）、右键菜单、零外部 DLL 依赖。
+
+---
+
+## 快捷键（Windows 版）
+
+| 按键 / 操作 | 功能 |
+| --- | --- |
+| 双击窗口 / `F11` / `F` | 一键全屏 / 退出全屏（`Esc` 也可退出） |
+| `P` | 切换纯黑 OLED 省电模式 |
+| `T` | 窗口置顶开关 |
+| `Space` | 番茄钟开启时暂停 / 继续 |
+| 鼠标右键 | 打开菜单（番茄钟、主题与自动夜间、12/24h、秒数显示） |
+
+---
+
+## 源码结构
+
+```text
+android/   纯原生 Android 工程源码（使用 aapt2 + javac + d8 + zipalign + apksigner 构建）
+windows/   纯原生 Win32 C 源码与图标资源（使用 x86_64-w64-mingw32-gcc 构建）
+```
+
+### 本地编译 Windows 版
+
+```bash
+x86_64-w64-mingw32-windres windows/app.rc -O coff -o app.res
+x86_64-w64-mingw32-gcc -O2 -mwindows -municode -static-libgcc \
+  windows/chenxi_win.c app.res -o ChenxiClock_Windows.exe \
+  -lgdi32 -luser32 -lshell32
+```
+
+### 开源协议
+
+基于 [MIT License](LICENSE) 开源。

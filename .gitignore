@@ -1,0 +1,9 @@
+*.apk
+*.exe
+*.keystore
+*.jks
+*.dex
+*.class
+*.res
+build/
+out/
