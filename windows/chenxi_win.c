@@ -1,10 +1,12 @@
-#define UNICODE
-#define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winhttp.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "cities_data.h"
 
 /* Menu IDs */
 #define IDM_FULLSCREEN    1001
@@ -12,6 +14,8 @@
 #define IDM_TOPMOST       1003
 #define IDM_FMT24         1004
 #define IDM_SECONDS       1005
+#define IDM_SHOW_WEATHER  1006
+#define IDM_REFRESH_WX    1007
 #define IDM_THEME_PAPER   1010
 #define IDM_THEME_CELADON 1011
 #define IDM_THEME_DUSK    1012
@@ -24,10 +28,18 @@
 #define IDM_POMO_5B       1023
 #define IDM_POMO_PAUSE    1024
 #define IDM_POMO_STOP     1025
+#define IDM_CITY_AUTO     1100
+#define IDM_CITY_PICKER   1101
 #define IDM_OPEN_SITE     1030
+#define IDM_OPEN_IPSB     1032
 #define IDM_EXIT          1031
 
-#define TIMER_CLOCK 1
+#define TIMER_CLOCK       1
+#define TIMER_WEATHER     2
+#define WM_APP_WX_UPDATE  (WM_APP + 1)
+#define WM_APP_GEO_DONE   (WM_APP + 2)
+
+#define REG_SUBKEY L"Software\\iLykTop\\ChenxiClock"
 
 typedef struct {
     COLORREF bg;
@@ -38,33 +50,349 @@ typedef struct {
     COLORREF track;
 } ThemeColors;
 
+
 /* App state */
+static HWND g_hwnd = NULL;
 static BOOL g_fullscreen = FALSE;
 static BOOL g_powerSave = FALSE;
 static BOOL g_topMost = FALSE;
 static BOOL g_use24h = TRUE;
 static BOOL g_showSeconds = TRUE;
+static BOOL g_showWeather = TRUE;
 static int  g_themeIdx = 2;       /* 0=paper, 1=celadon, 2=dusk, 3=oled */
 static int  g_autoNight = 0;      /* 0=manual, 1=auto(paper/dusk), 2=auto(paper/oled) */
+static BOOL g_autoIp = TRUE;      /* TRUE = Auto IP (DEFAULT) */
+static wchar_t g_manualName[64] = L"北京市";
+static double g_manualLat = 39.9042;
+static double g_manualLon = 116.4074;
 
 static WINDOWPLACEMENT g_prevPlacement = { sizeof(WINDOWPLACEMENT) };
 static DWORD g_prevStyle = 0;
 
-/* Pomodoro state (milliseconds via GetTickCount64) */
+/* Pomodoro state */
 static BOOL g_pomoActive = FALSE;
 static BOOL g_pomoRunning = FALSE;
 static BOOL g_pomoIsBreak = FALSE;
 static ULONGLONG g_pomoEndTick = 0;
 static ULONGLONG g_pomoRemMs = 0;
 
+/* Weather & IP geo state (protected by critical section) */
+static CRITICAL_SECTION g_wxLock;
+static wchar_t g_weatherText[160] = L"";
+static wchar_t g_locStatusText[64] = L"";
+static LONG g_wxReqSeq = 0;
+
 /* Anti-burn-in pixel drift for pure-black OLED mode */
 static int g_lastDriftMin = -1;
 static int g_driftX = 0;
 static int g_driftY = 0;
 
-/* Cached clickable credit rect */
+/* Cached clickable rects */
 static RECT g_creditRect = {0, 0, 0, 0};
+static RECT g_weatherRect = {0, 0, 0, 0};
 
+/* =====================================================================
+   Registry Persistence (Clean, zero stray files)
+   ===================================================================== */
+static void LoadPrefs(void) {
+    HKEY hKey;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD val, sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"themeIdx", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_themeIdx = (int)val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"autoNight", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_autoNight = (int)val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"use24h", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_use24h = (BOOL)val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"showSeconds", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_showSeconds = (BOOL)val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"showWeather", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_showWeather = (BOOL)val;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"autoIp", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
+            g_autoIp = (val != 0);
+        }
+        sz = sizeof(g_manualName);
+        RegQueryValueExW(hKey, L"manualName", NULL, NULL, (LPBYTE)g_manualName, &sz);
+        wchar_t numBuf[48];
+        sz = sizeof(numBuf);
+        if (RegQueryValueExW(hKey, L"manualLat", NULL, NULL, (LPBYTE)numBuf, &sz) == ERROR_SUCCESS) {
+            g_manualLat = wcstod(numBuf, NULL);
+        }
+        sz = sizeof(numBuf);
+        if (RegQueryValueExW(hKey, L"manualLon", NULL, NULL, (LPBYTE)numBuf, &sz) == ERROR_SUCCESS) {
+            g_manualLon = wcstod(numBuf, NULL);
+        }
+        sz = sizeof(g_weatherText);
+        RegQueryValueExW(hKey, L"cachedWeather", NULL, NULL, (LPBYTE)g_weatherText, &sz);
+        RegCloseKey(hKey);
+    }
+}
+
+static void SavePrefs(void) {
+    HKEY hKey;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+        DWORD val;
+        val = (DWORD)g_themeIdx;    RegSetValueExW(hKey, L"themeIdx", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)g_autoNight;   RegSetValueExW(hKey, L"autoNight", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)g_use24h;      RegSetValueExW(hKey, L"use24h", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)g_showSeconds; RegSetValueExW(hKey, L"showSeconds", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)g_showWeather; RegSetValueExW(hKey, L"showWeather", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)(g_autoIp ? 1 : 0); RegSetValueExW(hKey, L"autoIp", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        RegSetValueExW(hKey, L"manualName", 0, REG_SZ, (const BYTE*)g_manualName, (DWORD)((wcslen(g_manualName) + 1) * sizeof(wchar_t)));
+        wchar_t latS[48], lonS[48];
+        swprintf(latS, 48, L"%.5f", g_manualLat);
+        swprintf(lonS, 48, L"%.5f", g_manualLon);
+        RegSetValueExW(hKey, L"manualLat", 0, REG_SZ, (const BYTE*)latS, (DWORD)((wcslen(latS) + 1) * sizeof(wchar_t)));
+        RegSetValueExW(hKey, L"manualLon", 0, REG_SZ, (const BYTE*)lonS, (DWORD)((wcslen(lonS) + 1) * sizeof(wchar_t)));
+        EnterCriticalSection(&g_wxLock);
+        if (g_weatherText[0]) {
+            RegSetValueExW(hKey, L"cachedWeather", 0, REG_SZ, (const BYTE*)g_weatherText,
+                           (DWORD)((wcslen(g_weatherText) + 1) * sizeof(wchar_t)));
+        }
+        LeaveCriticalSection(&g_wxLock);
+        RegCloseKey(hKey);
+    }
+}
+
+/* =====================================================================
+   Minimal WinHTTP GET + Lightweight JSON Value Extractors
+   ===================================================================== */
+static BOOL WinHttpGetUtf8(const wchar_t* host, const wchar_t* path, char* outBuf, size_t outCap) {
+    BOOL ok = FALSE;
+    outBuf[0] = '\0';
+    HINTERNET hSession = WinHttpOpen(L"ChenxiClockWin/2.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        hSession = WinHttpOpen(L"ChenxiClockWin/2.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!hSession) return FALSE;
+    WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 6000);
+
+    HINTERNET hConn = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (hReq) {
+            if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(hReq, NULL)) {
+                DWORD status = 0, ssz = sizeof(status);
+                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+                if (status == 200) {
+                    size_t total = 0;
+                    DWORD avail = 0;
+                    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && total + 1 < outCap) {
+                        DWORD toRead = avail;
+                        if (toRead > (DWORD)(outCap - 1 - total)) toRead = (DWORD)(outCap - 1 - total);
+                        DWORD read = 0;
+                        if (!WinHttpReadData(hReq, outBuf + total, toRead, &read) || read == 0) break;
+                        total += read;
+                    }
+                    outBuf[total] = '\0';
+                    ok = (total > 2);
+                }
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
+static BOOL JsonGetNumberAfter(const char* src, const char* key, double* outVal) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(src, pat);
+    if (!p) return FALSE;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '"' || *p == '[') p++;
+    char* end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) return FALSE;
+    *outVal = v;
+    return TRUE;
+}
+
+static BOOL JsonGetString(const char* src, const char* key, char* outBuf, size_t cap) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(src, pat);
+    if (!p) return FALSE;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    if (*p != '"') return FALSE;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < cap) {
+        if (*p == '\\' && p[1]) p++;
+        outBuf[n++] = *p++;
+    }
+    outBuf[n] = '\0';
+    return (n > 0);
+}
+
+static const wchar_t* WmoToChinese(int code) {
+    if (code == 0) return L"晴朗";
+    if (code == 1) return L"晴间少云";
+    if (code == 2) return L"多云";
+    if (code == 3) return L"阴";
+    if (code == 45 || code == 48) return L"雾";
+    if (code >= 51 && code <= 57) return L"毛毛雨";
+    if (code >= 61 && code <= 67) return L"雨";
+    if (code >= 71 && code <= 77) return L"雪";
+    if (code >= 80 && code <= 82) return L"阵雨";
+    if (code >= 85 && code <= 86) return L"阵雪";
+    if (code >= 95) return L"雷阵雨";
+    return L"多云";
+}
+
+typedef struct {
+    LONG seq;
+    BOOL isAuto;
+    wchar_t name[64];
+    double lat;
+    double lon;
+} WeatherJob;
+
+static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
+    WeatherJob* job = (WeatherJob*)param;
+    LONG mySeq = job->seq;
+    BOOL isAuto = job->isAuto;
+    wchar_t manualN[64];
+    wcsncpy(manualN, job->name, 63);
+    manualN[63] = L'\0';
+    double manualLa = job->lat;
+    double manualLo = job->lon;
+    free(job);
+
+    char buf[16384];
+    wchar_t cityW[64] = L"";
+    double lat = 39.9042, lon = 116.4074;
+    BOOL gotCoords = FALSE;
+
+    if (isAuto) {
+        /* 1. api.ip.sb/geoip -> 2. ipwho.is -> 3. get.geojs.io */
+        const wchar_t* hosts[3] = { L"api.ip.sb", L"ipwho.is", L"get.geojs.io" };
+        const wchar_t* paths[3] = { L"/geoip", L"/", L"/v1/ip/geo.json" };
+        for (int i = 0; i < 3 && !gotCoords; i++) {
+            if (WinHttpGetUtf8(hosts[i], paths[i], buf, sizeof(buf))) {
+                double la = 0, lo = 0;
+                if (JsonGetNumberAfter(buf, "latitude", &la) && JsonGetNumberAfter(buf, "longitude", &lo)) {
+                    lat = la;
+                    lon = lo;
+                    char cname[96] = "";
+                    if (!JsonGetString(buf, "city", cname, sizeof(cname))) {
+                        if (!JsonGetString(buf, "region", cname, sizeof(cname))) {
+                            JsonGetString(buf, "country", cname, sizeof(cname));
+                        }
+                    }
+                    if (cname[0]) {
+                        MultiByteToWideChar(CP_UTF8, 0, cname, -1, cityW, 64);
+                    } else {
+                        wcscpy(cityW, L"当前位置");
+                    }
+                    gotCoords = TRUE;
+                }
+            }
+        }
+        if (!gotCoords) {
+            wcscpy(cityW, g_cityDb[0].city);
+            lat = g_cityDb[0].lat;
+            lon = g_cityDb[0].lon;
+        }
+    } else {
+        wcsncpy(cityW, manualN, 63);
+        cityW[63] = L'\0';
+        lat = manualLa;
+        lon = manualLo;
+        gotCoords = TRUE;
+    }
+
+    /* Fetch Open-Meteo forecast */
+    wchar_t wxPath[256];
+    swprintf(wxPath, 256,
+        L"/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+        lat, lon);
+
+    BOOL wxOk = FALSE;
+    wchar_t resultW[160] = L"";
+    if (WinHttpGetUtf8(L"api.open-meteo.com", wxPath, buf, sizeof(buf))) {
+        const char* curSec = strstr(buf, "\"current\"");
+        const char* daySec = strstr(buf, "\"daily\"");
+        double temp = 0, wcode = 2, tmin = 0, tmax = 0;
+        if (curSec && JsonGetNumberAfter(curSec, "temperature_2m", &temp)) {
+            JsonGetNumberAfter(curSec, "weather_code", &wcode);
+            const wchar_t* cond = WmoToChinese((int)(wcode + 0.5));
+            BOOL hasRange = (daySec && JsonGetNumberAfter(daySec, "temperature_2m_min", &tmin) &&
+                             JsonGetNumberAfter(daySec, "temperature_2m_max", &tmax));
+            if (isAuto) {
+                if (hasRange) {
+                    swprintf(resultW, 160, L"自动 · %s · %s %d°C  %d°/%d°",
+                             cityW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
+                } else {
+                    swprintf(resultW, 160, L"自动 · %s · %s %d°C", cityW, cond, (int)llround(temp));
+                }
+            } else {
+                if (hasRange) {
+                    swprintf(resultW, 160, L"%s · %s %d°C  %d°/%d°",
+                             cityW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
+                } else {
+                    swprintf(resultW, 160, L"%s · %s %d°C", cityW, cond, (int)llround(temp));
+                }
+            }
+            wxOk = TRUE;
+        }
+    }
+
+    EnterCriticalSection(&g_wxLock);
+    if (mySeq == g_wxReqSeq) {
+        if (wxOk) {
+            wcsncpy(g_weatherText, resultW, 159);
+            g_weatherText[159] = L'\0';
+        } else if (!g_weatherText[0]) {
+            swprintf(g_weatherText, 160, L"%s · 离线", cityW);
+        }
+        g_locStatusText[0] = L'\0';
+    }
+    LeaveCriticalSection(&g_wxLock);
+
+    if (wxOk) SavePrefs();
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_WX_UPDATE, 0, 0);
+    return 0;
+}
+
+static void TriggerWeatherRefreshEx(BOOL showHint) {
+    if (!g_showWeather) return;
+    LONG seq = InterlockedIncrement(&g_wxReqSeq);
+    if (showHint) {
+        EnterCriticalSection(&g_wxLock);
+        wcscpy(g_locStatusText, g_autoIp ? L"正在更新位置…" : L"正在更新天气…");
+        LeaveCriticalSection(&g_wxLock);
+        if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+    }
+
+    WeatherJob* job = (WeatherJob*)malloc(sizeof(WeatherJob));
+    if (!job) return;
+    job->seq = seq;
+    job->isAuto = g_autoIp;
+    wcsncpy(job->name, g_manualName, 63);
+    job->name[63] = L'\0';
+    job->lat = g_manualLat;
+    job->lon = g_manualLon;
+    HANDLE h = CreateThread(NULL, 0, WeatherWorkerThread, job, 0, NULL);
+    if (h) CloseHandle(h);
+    else free(job);
+}
+
+static void TriggerWeatherRefresh(void) {
+    TriggerWeatherRefreshEx(TRUE);
+}
+
+/* =====================================================================
+   Themes, Fullscreen, Pomodoro & Menu
+   ===================================================================== */
 static int ResolveTheme(int hour24) {
     if (g_powerSave) return 3;
     if (g_autoNight == 1) return (hour24 >= 6 && hour24 < 19) ? 0 : 2;
@@ -74,34 +402,22 @@ static int ResolveTheme(int hour24) {
 
 static ThemeColors GetThemeColors(int t) {
     ThemeColors c;
-    if (t == 0) { /* 宣纸晨光 */
-        c.bg = RGB(244, 241, 234);
-        c.primary = RGB(29, 27, 24);
-        c.secondary = RGB(92, 86, 77);
-        c.muted = RGB(138, 131, 120);
-        c.accent = RGB(196, 93, 54);
-        c.track = RGB(222, 218, 210);
-    } else if (t == 1) { /* 青瓷晴岚 */
-        c.bg = RGB(238, 243, 241);
-        c.primary = RGB(23, 36, 34);
-        c.secondary = RGB(78, 97, 93);
-        c.muted = RGB(124, 143, 139);
-        c.accent = RGB(44, 111, 102);
-        c.track = RGB(214, 224, 220);
-    } else if (t == 2) { /* 暮色琥珀 */
-        c.bg = RGB(20, 19, 17);
-        c.primary = RGB(239, 234, 224);
-        c.secondary = RGB(181, 174, 162);
-        c.muted = RGB(125, 119, 109);
-        c.accent = RGB(219, 137, 80);
-        c.track = RGB(48, 45, 40);
-    } else { /* 纯黑省电 OLED */
-        c.bg = RGB(0, 0, 0);
-        c.primary = RGB(226, 221, 211);
-        c.secondary = RGB(140, 134, 124);
-        c.muted = RGB(92, 88, 82);
-        c.accent = RGB(212, 134, 79);
-        c.track = RGB(36, 34, 32);
+    if (t == 0) {
+        c.bg = RGB(244, 241, 234); c.primary = RGB(29, 27, 24);
+        c.secondary = RGB(92, 86, 77); c.muted = RGB(138, 131, 120);
+        c.accent = RGB(196, 93, 54); c.track = RGB(222, 218, 210);
+    } else if (t == 1) {
+        c.bg = RGB(238, 243, 241); c.primary = RGB(23, 36, 34);
+        c.secondary = RGB(78, 97, 93); c.muted = RGB(124, 143, 139);
+        c.accent = RGB(44, 111, 102); c.track = RGB(214, 224, 220);
+    } else if (t == 2) {
+        c.bg = RGB(20, 19, 17); c.primary = RGB(239, 234, 224);
+        c.secondary = RGB(181, 174, 162); c.muted = RGB(125, 119, 109);
+        c.accent = RGB(219, 137, 80); c.track = RGB(48, 45, 40);
+    } else {
+        c.bg = RGB(0, 0, 0); c.primary = RGB(226, 221, 211);
+        c.secondary = RGB(140, 134, 124); c.muted = RGB(92, 88, 82);
+        c.accent = RGB(212, 134, 79); c.track = RGB(36, 34, 32);
     }
     return c;
 }
@@ -156,10 +472,419 @@ static void TogglePomodoroPause(void) {
     }
 }
 
+
+/* =====================================================================
+   v2.3.0 Native Win32 Region Picker Dialog (Hybrid Search + 3-Level Combo)
+   ===================================================================== */
+#define IDC_CP_AUTO     2001
+#define IDC_CP_SEARCH   2002
+#define IDC_CP_SEARCHBT 2003
+#define IDC_CP_LIST     2004
+#define IDC_CP_COUNTRY  2005
+#define IDC_CP_ADMIN    2006
+#define IDC_CP_CITY     2007
+#define IDC_CP_OK       2008
+#define IDC_CP_CANCEL   2009
+
+typedef struct {
+    wchar_t name[64];
+    wchar_t sub[96];
+    double lat;
+    double lon;
+    BOOL online;
+} SearchMatch;
+
+#define MAX_SEARCH_MATCHES 24
+static HWND g_cpWnd = NULL;
+static HFONT g_cpFont = NULL;
+static SearchMatch g_cpMatches[MAX_SEARCH_MATCHES];
+static int g_cpMatchCount = 0;
+static LONG g_cpSearchSeq = 0;
+
+static void UrlEncodeUtf8(const wchar_t* wide, char* out, size_t cap) {
+    char u8[256] = "";
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, u8, sizeof(u8), NULL, NULL);
+    size_t o = 0;
+    for (size_t i = 0; u8[i] && o + 4 < cap; i++) {
+        unsigned char c = (unsigned char)u8[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out[o++] = (char)c;
+        } else {
+            o += (size_t)snprintf(out + o, cap - o, "%%%02X", c);
+        }
+    }
+    out[o] = '\0';
+}
+
+static BOOL WcsContainsI(const wchar_t* hay, const wchar_t* needle) {
+    if (!needle || !needle[0]) return TRUE;
+    wchar_t h[128], n[128];
+    wcsncpy(h, hay, 127); h[127] = L'\0';
+    wcsncpy(n, needle, 127); n[127] = L'\0';
+    CharLowerW(h);
+    CharLowerW(n);
+    return wcsstr(h, n) != NULL;
+}
+
+static void CpFillListBox(HWND hDlg) {
+    HWND hList = GetDlgItem(hDlg, IDC_CP_LIST);
+    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < g_cpMatchCount; i++) {
+        wchar_t row[200];
+        swprintf(row, 200, L"%s  (%s · %s)", g_cpMatches[i].name, g_cpMatches[i].sub,
+                 g_cpMatches[i].online ? L"在线" : L"内置");
+        SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)row);
+    }
+}
+
+static void CpRunLocalSearch(HWND hDlg) {
+    wchar_t q[96] = L"";
+    GetWindowTextW(GetDlgItem(hDlg, IDC_CP_SEARCH), q, 96);
+    g_cpMatchCount = 0;
+    if (!q[0]) {
+        CpFillListBox(hDlg);
+        return;
+    }
+    for (int i = 0; i < CITY_DB_COUNT && g_cpMatchCount < 12; i++) {
+        if (WcsContainsI(g_cityDb[i].city, q) || WcsContainsI(g_cityDb[i].admin, q) || WcsContainsI(g_cityDb[i].country, q)) {
+            SearchMatch* m = &g_cpMatches[g_cpMatchCount++];
+            wcsncpy(m->name, g_cityDb[i].city, 63); m->name[63] = L'\0';
+            swprintf(m->sub, 96, L"%s · %s", g_cityDb[i].country, g_cityDb[i].admin);
+            m->lat = g_cityDb[i].lat;
+            m->lon = g_cityDb[i].lon;
+            m->online = FALSE;
+        }
+    }
+    CpFillListBox(hDlg);
+}
+
+typedef struct {
+    HWND hDlg;
+    LONG seq;
+    wchar_t query[96];
+} GeoJob;
+
+typedef struct {
+    LONG seq;
+    int count;
+    SearchMatch items[8];
+} GeoResult;
+
+static DWORD WINAPI GeoSearchWorker(LPVOID param) {
+    GeoJob* job = (GeoJob*)param;
+    GeoResult* res = (GeoResult*)calloc(1, sizeof(GeoResult));
+    if (!res) { free(job); return 0; }
+    res->seq = job->seq;
+
+    char enc[384] = "";
+    UrlEncodeUtf8(job->query, enc, sizeof(enc));
+    wchar_t encW[384] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, enc, -1, encW, 384);
+
+    wchar_t path[512];
+    swprintf(path, 512, L"/v1/search?name=%s&count=6&language=zh&format=json", encW);
+
+    char buf[16384];
+    if (WinHttpGetUtf8(L"geocoding-api.open-meteo.com", path, buf, sizeof(buf))) {
+        const char* p = strstr(buf, "\"results\"");
+        if (p) p = strchr(p, '[');
+        while (p && res->count < 6) {
+            const char* obj = strchr(p, '{');
+            if (!obj) break;
+            const char* end = strchr(obj, '}');
+            if (!end) break;
+            size_t len = (size_t)(end - obj + 1);
+            if (len < 2048) {
+                char slice[2048];
+                memcpy(slice, obj, len);
+                slice[len] = '\0';
+                char nameA[96] = "", countryA[96] = "", adminA[96] = "";
+                double la = 0, lo = 0;
+                if (JsonGetString(slice, "name", nameA, sizeof(nameA)) &&
+                    JsonGetNumberAfter(slice, "latitude", &la) &&
+                    JsonGetNumberAfter(slice, "longitude", &lo)) {
+                    JsonGetString(slice, "country", countryA, sizeof(countryA));
+                    JsonGetString(slice, "admin1", adminA, sizeof(adminA));
+                    SearchMatch* m = &res->items[res->count++];
+                    MultiByteToWideChar(CP_UTF8, 0, nameA, -1, m->name, 64);
+                    wchar_t coW[48] = L"", adW[48] = L"";
+                    if (countryA[0]) MultiByteToWideChar(CP_UTF8, 0, countryA, -1, coW, 48);
+                    if (adminA[0]) MultiByteToWideChar(CP_UTF8, 0, adminA, -1, adW, 48);
+                    if (coW[0] && adW[0] && wcscmp(adW, m->name) != 0) swprintf(m->sub, 96, L"%s · %s", coW, adW);
+                    else if (coW[0]) wcsncpy(m->sub, coW, 95);
+                    else wcscpy(m->sub, L"全球地区");
+                    m->lat = la;
+                    m->lon = lo;
+                    m->online = TRUE;
+                }
+            }
+            p = end + 1;
+        }
+    }
+
+    if (IsWindow(job->hDlg)) {
+        PostMessageW(job->hDlg, WM_APP_GEO_DONE, 0, (LPARAM)res);
+    } else {
+        free(res);
+    }
+    free(job);
+    return 0;
+}
+
+static void CpTriggerOnlineSearch(HWND hDlg) {
+    CpRunLocalSearch(hDlg);
+    wchar_t q[96] = L"";
+    GetWindowTextW(GetDlgItem(hDlg, IDC_CP_SEARCH), q, 96);
+    if (wcslen(q) < 1) return;
+    GeoJob* job = (GeoJob*)calloc(1, sizeof(GeoJob));
+    if (!job) return;
+    job->hDlg = hDlg;
+    job->seq = InterlockedIncrement(&g_cpSearchSeq);
+    wcsncpy(job->query, q, 95);
+    HANDLE h = CreateThread(NULL, 0, GeoSearchWorker, job, 0, NULL);
+    if (h) CloseHandle(h);
+    else free(job);
+}
+
+static void CpSyncCities(HWND hDlg) {
+    HWND hCo = GetDlgItem(hDlg, IDC_CP_COUNTRY);
+    HWND hAd = GetDlgItem(hDlg, IDC_CP_ADMIN);
+    HWND hCi = GetDlgItem(hDlg, IDC_CP_CITY);
+    wchar_t co[64] = L"", ad[64] = L"";
+    int coIdx = (int)SendMessageW(hCo, CB_GETCURSEL, 0, 0);
+    int adIdx = (int)SendMessageW(hAd, CB_GETCURSEL, 0, 0);
+    if (coIdx >= 0) SendMessageW(hCo, CB_GETLBTEXT, coIdx, (LPARAM)co);
+    if (adIdx >= 0) SendMessageW(hAd, CB_GETLBTEXT, adIdx, (LPARAM)ad);
+    SendMessageW(hCi, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < CITY_DB_COUNT; i++) {
+        if (wcscmp(g_cityDb[i].country, co) == 0 && wcscmp(g_cityDb[i].admin, ad) == 0) {
+            LRESULT idx = SendMessageW(hCi, CB_ADDSTRING, 0, (LPARAM)g_cityDb[i].city);
+            SendMessageW(hCi, CB_SETITEMDATA, (WPARAM)idx, (LPARAM)i);
+        }
+    }
+    SendMessageW(hCi, CB_SETCURSEL, 0, 0);
+}
+
+static void CpSyncAdmins(HWND hDlg) {
+    HWND hCo = GetDlgItem(hDlg, IDC_CP_COUNTRY);
+    HWND hAd = GetDlgItem(hDlg, IDC_CP_ADMIN);
+    wchar_t co[64] = L"";
+    int coIdx = (int)SendMessageW(hCo, CB_GETCURSEL, 0, 0);
+    if (coIdx >= 0) SendMessageW(hCo, CB_GETLBTEXT, coIdx, (LPARAM)co);
+    SendMessageW(hAd, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < CITY_DB_COUNT; i++) {
+        if (wcscmp(g_cityDb[i].country, co) == 0) {
+            if (SendMessageW(hAd, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g_cityDb[i].admin) == CB_ERR) {
+                SendMessageW(hAd, CB_ADDSTRING, 0, (LPARAM)g_cityDb[i].admin);
+            }
+        }
+    }
+    SendMessageW(hAd, CB_SETCURSEL, 0, 0);
+    CpSyncCities(hDlg);
+}
+
+static void CpInitCombos(HWND hDlg) {
+    HWND hCo = GetDlgItem(hDlg, IDC_CP_COUNTRY);
+    HWND hAd = GetDlgItem(hDlg, IDC_CP_ADMIN);
+    HWND hCi = GetDlgItem(hDlg, IDC_CP_CITY);
+    SendMessageW(hCo, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < CITY_DB_COUNT; i++) {
+        if (SendMessageW(hCo, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g_cityDb[i].country) == CB_ERR) {
+            SendMessageW(hCo, CB_ADDSTRING, 0, (LPARAM)g_cityDb[i].country);
+        }
+    }
+    int foundIdx = 0;
+    for (int i = 0; i < CITY_DB_COUNT; i++) {
+        if (wcscmp(g_cityDb[i].city, g_manualName) == 0) { foundIdx = i; break; }
+    }
+    LRESULT coPos = SendMessageW(hCo, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g_cityDb[foundIdx].country);
+    SendMessageW(hCo, CB_SETCURSEL, coPos >= 0 ? (WPARAM)coPos : 0, 0);
+    CpSyncAdmins(hDlg);
+    LRESULT adPos = SendMessageW(hAd, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g_cityDb[foundIdx].admin);
+    if (adPos >= 0) { SendMessageW(hAd, CB_SETCURSEL, (WPARAM)adPos, 0); CpSyncCities(hDlg); }
+    LRESULT ciPos = SendMessageW(hCi, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g_cityDb[foundIdx].city);
+    if (ciPos >= 0) SendMessageW(hCi, CB_SETCURSEL, (WPARAM)ciPos, 0);
+}
+
+static void ApplyManualCityWin(const wchar_t* name, double lat, double lon) {
+    g_autoIp = FALSE;
+    wcsncpy(g_manualName, name, 63);
+    g_manualName[63] = L'\0';
+    g_manualLat = lat;
+    g_manualLon = lon;
+    SavePrefs();
+    TriggerWeatherRefresh();
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_cpFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+            HWND h;
+            h = CreateWindowW(L"BUTTON", g_autoIp ? L"✓ 自动定位（IP 归属地 · 当前已启用）" : L"自动定位（IP 归属地）",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 14, 428, 34, hwnd, (HMENU)IDC_CP_AUTO, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"STATIC", L"全球城市 / 区县搜索（支持中英文，双击结果立即生效）：",
+                              WS_CHILD | WS_VISIBLE, 16, 58, 428, 20, hwnd, NULL, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 82, 330, 28, hwnd, (HMENU)IDC_CP_SEARCH, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", L"联网搜索",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 354, 81, 90, 30, hwnd, (HMENU)IDC_CP_SEARCHBT, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 16, 118, 428, 126, hwnd, (HMENU)IDC_CP_LIST, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"STATIC", L"或通过三级联动选择（国家/地区 → 省/州 → 城市）：",
+                              WS_CHILD | WS_VISIBLE, 16, 254, 428, 20, hwnd, NULL, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+                              16, 280, 136, 220, hwnd, (HMENU)IDC_CP_COUNTRY, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+                              160, 280, 136, 220, hwnd, (HMENU)IDC_CP_ADMIN, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+                              304, 280, 140, 220, hwnd, (HMENU)IDC_CP_CITY, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", L"确认选择",
+                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 240, 330, 100, 34, hwnd, (HMENU)IDC_CP_OK, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", L"取消",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 348, 330, 96, 34, hwnd, (HMENU)IDC_CP_CANCEL, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            CpInitCombos(hwnd);
+            return 0;
+        }
+        case WM_APP_GEO_DONE: {
+            GeoResult* res = (GeoResult*)lParam;
+            if (res) {
+                if (res->seq == g_cpSearchSeq) {
+                    for (int i = 0; i < res->count && g_cpMatchCount < MAX_SEARCH_MATCHES; i++) {
+                        BOOL dup = FALSE;
+                        for (int m = 0; m < g_cpMatchCount; m++) {
+                            if (wcscmp(g_cpMatches[m].name, res->items[i].name) == 0 ||
+                                (fabs(g_cpMatches[m].lat - res->items[i].lat) < 0.15 &&
+                                 fabs(g_cpMatches[m].lon - res->items[i].lon) < 0.15)) {
+                                dup = TRUE; break;
+                            }
+                        }
+                        if (!dup) g_cpMatches[g_cpMatchCount++] = res->items[i];
+                    }
+                    CpFillListBox(hwnd);
+                }
+                free(res);
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wParam);
+            WORD code = HIWORD(wParam);
+            if (id == IDC_CP_AUTO) {
+                g_autoIp = TRUE;
+                SavePrefs();
+                TriggerWeatherRefresh();
+                DestroyWindow(hwnd);
+                return 0;
+            } else if (id == IDC_CP_SEARCH && code == EN_CHANGE) {
+                CpRunLocalSearch(hwnd);
+                return 0;
+            } else if (id == IDC_CP_SEARCHBT) {
+                CpTriggerOnlineSearch(hwnd);
+                return 0;
+            } else if (id == IDC_CP_LIST && code == LBN_DBLCLK) {
+                int sel = (int)SendMessageW(GetDlgItem(hwnd, IDC_CP_LIST), LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < g_cpMatchCount) {
+                    ApplyManualCityWin(g_cpMatches[sel].name, g_cpMatches[sel].lat, g_cpMatches[sel].lon);
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            } else if (id == IDC_CP_COUNTRY && code == CBN_SELCHANGE) {
+                CpSyncAdmins(hwnd);
+                return 0;
+            } else if (id == IDC_CP_ADMIN && code == CBN_SELCHANGE) {
+                CpSyncCities(hwnd);
+                return 0;
+            } else if (id == IDC_CP_OK) {
+                int lbSel = (int)SendMessageW(GetDlgItem(hwnd, IDC_CP_LIST), LB_GETCURSEL, 0, 0);
+                if (lbSel >= 0 && lbSel < g_cpMatchCount) {
+                    ApplyManualCityWin(g_cpMatches[lbSel].name, g_cpMatches[lbSel].lat, g_cpMatches[lbSel].lon);
+                } else {
+                    HWND hCi = GetDlgItem(hwnd, IDC_CP_CITY);
+                    int ciSel = (int)SendMessageW(hCi, CB_GETCURSEL, 0, 0);
+                    if (ciSel >= 0) {
+                        int dbIdx = (int)SendMessageW(hCi, CB_GETITEMDATA, (WPARAM)ciSel, 0);
+                        if (dbIdx >= 0 && dbIdx < CITY_DB_COUNT) {
+                            ApplyManualCityWin(g_cityDb[dbIdx].city, g_cityDb[dbIdx].lat, g_cityDb[dbIdx].lon);
+                        }
+                    }
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            } else if (id == IDC_CP_CANCEL) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_DESTROY:
+            if (g_cpFont) { DeleteObject(g_cpFont); g_cpFont = NULL; }
+            g_cpWnd = NULL;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void OpenCityPickerWindow(HWND parent) {
+    if (g_cpWnd && IsWindow(g_cpWnd)) {
+        SetForegroundWindow(g_cpWnd);
+        return;
+    }
+    static BOOL registered = FALSE;
+    if (!registered) {
+        WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+        wc.lpfnWndProc = CityPickerProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ChenxiCityPickerClass";
+        RegisterClassExW(&wc);
+        registered = TRUE;
+    }
+    RECT pr;
+    GetWindowRect(parent, &pr);
+    int w = 476, h = 415;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    g_cpWnd = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0),
+        L"ChenxiCityPickerClass",
+        L"选择天气地区 · 晨夕时钟 v2.3.0",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h,
+        parent, NULL, GetModuleHandleW(NULL), NULL
+    );
+}
+
 static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     HMENU hMenu = CreatePopupMenu();
     HMENU hTheme = CreatePopupMenu();
     HMENU hPomo = CreatePopupMenu();
+    HMENU hCity = CreatePopupMenu();
 
     AppendMenuW(hMenu, MF_STRING | (g_fullscreen ? MF_CHECKED : 0), IDM_FULLSCREEN, L"一键全屏 (F11 / 双击)");
     AppendMenuW(hMenu, MF_STRING | (g_powerSave ? MF_CHECKED : 0), IDM_POWERSAVE, L"纯黑省电模式 (P)");
@@ -188,11 +913,23 @@ static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     AppendMenuW(hTheme, MF_STRING | (g_autoNight == 2 ? MF_CHECKED : 0), IDM_AUTO_OLED, L"自适应自动夜间（夜纯黑）");
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTheme, L"主题与自动夜间");
 
+    /* Weather Region submenu (Auto IP default + 3-level picker & global search dialog) */
+    AppendMenuW(hCity, MF_STRING | (g_autoIp ? MF_CHECKED : 0), IDM_CITY_AUTO, L"自动定位（IP 归属地）");
+    wchar_t pickLbl[128];
+    if (g_autoIp) wcscpy(pickLbl, L"选择地区 / 全球搜索…");
+    else swprintf(pickLbl, 128, L"选择地区 / 全球搜索…（当前：%s）", g_manualName);
+    AppendMenuW(hCity, MF_STRING | (!g_autoIp ? MF_CHECKED : 0), IDM_CITY_PICKER, pickLbl);
+    AppendMenuW(hCity, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hCity, MF_STRING, IDM_REFRESH_WX, L"立即刷新位置与天气");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hCity, L"天气地区");
+
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING | (g_use24h ? MF_CHECKED : 0), IDM_FMT24, L"24 小时制");
     AppendMenuW(hMenu, MF_STRING | (g_showSeconds ? MF_CHECKED : 0), IDM_SECONDS, L"显示秒数与进度条");
+    AppendMenuW(hMenu, MF_STRING | (g_showWeather ? MF_CHECKED : 0), IDM_SHOW_WEATHER, L"显示实时天气");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, IDM_OPEN_SITE, L"关于 · www.iLyk.top");
+    AppendMenuW(hMenu, MF_STRING, IDM_OPEN_IPSB, L"IP 定位数据来源：IP.SB");
     AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出");
 
     SetForegroundWindow(hwnd);
@@ -200,6 +937,9 @@ static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     DestroyMenu(hMenu);
 }
 
+/* =====================================================================
+   Double-Buffered Renderer
+   ===================================================================== */
 static void RenderClock(HWND hwnd, HDC hdc) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -218,7 +958,6 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     ThemeColors col = GetThemeColors(activeTheme);
     BOOL isPureBlack = (activeTheme == 3);
 
-    /* Drift slightly each minute in pure black OLED mode */
     if (isPureBlack && st.wMinute != g_lastDriftMin) {
         g_lastDriftMin = st.wMinute;
         g_driftX = (rand() % 21) - 10;
@@ -228,13 +967,11 @@ static void RenderClock(HWND hwnd, HDC hdc) {
         g_driftY = 0;
     }
 
-    /* Fill background */
     HBRUSH bgBrush = CreateSolidBrush(col.bg);
     FillRect(memDC, &rc, bgBrush);
     DeleteObject(bgBrush);
     SetBkMode(memDC, TRANSPARENT);
 
-    /* Compute responsive sizes */
     int mainFontH = (int)(h * 0.34);
     int maxByW = (int)(w * (g_showSeconds ? 0.25 : 0.30));
     if (mainFontH > maxByW) mainFontH = maxByW;
@@ -245,9 +982,14 @@ static void RenderClock(HWND hwnd, HDC hdc) {
 
     int dateFontH = (int)(mainFontH * 0.14);
     if (dateFontH < 16) dateFontH = 16;
-    if (dateFontH > 34) dateFontH = 34;
+    if (dateFontH > 32) dateFontH = 32;
 
-    int smallFontH = 15;
+    int wxFontH = (int)(dateFontH * 0.90);
+    if (wxFontH < 15) wxFontH = 15;
+    if (wxFontH > 24) wxFontH = 24;
+
+    int smallFontH = 14;
+    int tinyFontH = 12;
 
     HFONT fMain = CreateFontW(-mainFontH, 0, 0, 0, FW_LIGHT, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -258,14 +1000,19 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     HFONT fDate = CreateFontW(-dateFontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    HFONT fWx = CreateFontW(-wxFontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
     HFONT fSmall = CreateFontW(-smallFontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    HFONT fTiny = CreateFontW(-tinyFontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
 
     int cx = w / 2 + g_driftX;
     int cy = h / 2 + g_driftY;
 
-    /* Format time */
     int dispHour = st.wHour;
     const wchar_t* period = L"";
     if (!g_use24h) {
@@ -278,7 +1025,6 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     wchar_t secBuf[8];
     swprintf(secBuf, 8, L"%02d", st.wSecond);
 
-    /* Measure time block */
     SelectObject(memDC, fMain);
     SIZE szHM = {0, 0};
     GetTextExtentPoint32W(memDC, hmBuf, (int)wcslen(hmBuf), &szHM);
@@ -290,9 +1036,9 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     int gap = g_showSeconds ? (int)(secFontH * 0.30) : 0;
     int totalTimeW = szHM.cx + gap + szSec.cx;
     int timeLeft = cx - totalTimeW / 2;
-    int timeTop = cy - szHM.cy / 2 - (int)(h * 0.02);
+    int timeTop = cy - szHM.cy / 2 - (int)(h * 0.04);
 
-    /* Draw Date + Weekday above clock */
+    /* Date + Weekday */
     static const wchar_t* wkNames[7] = { L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六" };
     wchar_t dateBuf[64];
     swprintf(dateBuf, 64, L"%04d 年 %02d 月 %02d 日   %s", st.wYear, st.wMonth, st.wDay, wkNames[st.wDayOfWeek % 7]);
@@ -301,12 +1047,12 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     RECT rDate = { 0, timeTop - dateFontH - 18, w, timeTop - 6 };
     DrawTextW(memDC, dateBuf, -1, &rDate, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
 
-    /* Draw HH:MM */
+    /* HH:MM */
     SelectObject(memDC, fMain);
     SetTextColor(memDC, col.primary);
     TextOutW(memDC, timeLeft, timeTop, hmBuf, (int)wcslen(hmBuf));
 
-    /* Draw seconds & AM/PM */
+    /* Seconds & AM/PM */
     if (g_showSeconds || !g_use24h) {
         SelectObject(memDC, fSec);
         int sx = timeLeft + szHM.cx + gap;
@@ -320,27 +1066,28 @@ static void RenderClock(HWND hwnd, HDC hdc) {
         }
     }
 
-    /* Draw 60-second hairline progress bar */
-    int barTop = timeTop + szHM.cy + 14;
+    int curY = timeTop + szHM.cy + 14;
+
+    /* 60-second hairline progress bar */
     if (g_showSeconds) {
         int barW = (int)(totalTimeW * 0.78);
         if (barW < 180) barW = 180;
         if (barW > w - 80) barW = w - 80;
         int barLeft = cx - barW / 2;
-        RECT rTrack = { barLeft, barTop, barLeft + barW, barTop + 3 };
+        RECT rTrack = { barLeft, curY, barLeft + barW, curY + 3 };
         HBRUSH trBr = CreateSolidBrush(col.track);
         FillRect(memDC, &rTrack, trBr);
         DeleteObject(trBr);
 
         int fillW = (int)(barW * ((st.wSecond + st.wMilliseconds / 1000.0) / 60.0));
-        RECT rFill = { barLeft, barTop, barLeft + fillW, barTop + 3 };
+        RECT rFill = { barLeft, curY, barLeft + fillW, curY + 3 };
         HBRUSH acBr = CreateSolidBrush(col.accent);
         FillRect(memDC, &rFill, acBr);
         DeleteObject(acBr);
-        barTop += 24;
+        curY += 22;
     }
 
-    /* Draw Pomodoro countdown if active */
+    /* Pomodoro countdown */
     if (g_pomoActive) {
         ULONGLONG rem = g_pomoRemMs;
         if (g_pomoRunning) {
@@ -355,11 +1102,42 @@ static void RenderClock(HWND hwnd, HDC hdc) {
                  g_pomoRunning ? L"" : L" · 已暂停");
         SelectObject(memDC, fDate);
         SetTextColor(memDC, col.accent);
-        RECT rPomo = { 0, barTop, w, barTop + dateFontH + 14 };
+        RECT rPomo = { 0, curY, w, curY + dateFontH + 8 };
         DrawTextW(memDC, pomoBuf, -1, &rPomo, DT_CENTER | DT_TOP | DT_SINGLELINE);
+        curY += dateFontH + 14;
     }
 
-    /* Subtle top-right shortcut hint (hidden in pure black fullscreen) */
+    /* Weather line + subtle updating status */
+    SetRectEmpty(&g_weatherRect);
+    if (g_showWeather) {
+        wchar_t wxSnap[160], stSnap[64];
+        EnterCriticalSection(&g_wxLock);
+        wcsncpy(wxSnap, g_weatherText, 159); wxSnap[159] = L'\0';
+        wcsncpy(stSnap, g_locStatusText, 63); stSnap[63] = L'\0';
+        LeaveCriticalSection(&g_wxLock);
+
+        if (wxSnap[0]) {
+            SelectObject(memDC, fWx);
+            SetTextColor(memDC, col.secondary);
+            SIZE szWx = {0, 0};
+            GetTextExtentPoint32W(memDC, wxSnap, (int)wcslen(wxSnap), &szWx);
+            int wxX = cx - szWx.cx / 2;
+            TextOutW(memDC, wxX, curY, wxSnap, (int)wcslen(wxSnap));
+            g_weatherRect.left = wxX - 10;
+            g_weatherRect.top = curY - 4;
+            g_weatherRect.right = wxX + szWx.cx + 10;
+            g_weatherRect.bottom = curY + szWx.cy + 4;
+            curY += szWx.cy + 6;
+        }
+        if (stSnap[0]) {
+            SelectObject(memDC, fTiny);
+            SetTextColor(memDC, col.muted);
+            RECT rSt = { 0, curY, w, curY + tinyFontH + 6 };
+            DrawTextW(memDC, stSnap, -1, &rSt, DT_CENTER | DT_TOP | DT_SINGLELINE);
+        }
+    }
+
+    /* Top-right shortcut hint */
     if (!(isPureBlack && g_fullscreen)) {
         SelectObject(memDC, fSmall);
         SetTextColor(memDC, col.muted);
@@ -367,7 +1145,7 @@ static void RenderClock(HWND hwnd, HDC hdc) {
         DrawTextW(memDC, L"右键菜单  ·  F11 全屏  ·  P 纯黑省电", -1, &rHint, DT_RIGHT | DT_TOP | DT_SINGLELINE);
     }
 
-    /* Subtle clickable website credit (hidden in pure black OLED mode) */
+    /* Subtle clickable credit (hidden in pure black OLED mode) */
     if (!isPureBlack) {
         const wchar_t* creditText = L"由iLyk.top 开发制作 · www.iLyk.top";
         SelectObject(memDC, fSmall);
@@ -375,7 +1153,7 @@ static void RenderClock(HWND hwnd, HDC hdc) {
         SIZE szCred = {0, 0};
         GetTextExtentPoint32W(memDC, creditText, (int)wcslen(creditText), &szCred);
         int credX = (w - szCred.cx) / 2;
-        int credY = h - szCred.cy - 18;
+        int credY = h - szCred.cy - 16;
         g_creditRect.left = credX - 8;
         g_creditRect.top = credY - 4;
         g_creditRect.right = credX + szCred.cx + 8;
@@ -393,7 +1171,9 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     DeleteObject(fMain);
     DeleteObject(fSec);
     DeleteObject(fDate);
+    DeleteObject(fWx);
     DeleteObject(fSmall);
+    DeleteObject(fTiny);
 }
 
 static void CheckPomodoroFinished(HWND hwnd) {
@@ -419,14 +1199,23 @@ static void CheckPomodoroFinished(HWND hwnd) {
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
+            g_hwnd = hwnd;
             SetTimer(hwnd, TIMER_CLOCK, 200, NULL);
+            SetTimer(hwnd, TIMER_WEATHER, 5 * 60 * 1000, NULL);
+            TriggerWeatherRefresh();
             return 0;
 
         case WM_TIMER:
             if (wParam == TIMER_CLOCK) {
                 CheckPomodoroFinished(hwnd);
                 InvalidateRect(hwnd, NULL, FALSE);
+            } else if (wParam == TIMER_WEATHER) {
+                TriggerWeatherRefreshEx(FALSE);
             }
+            return 0;
+
+        case WM_APP_WX_UPDATE:
+            InvalidateRect(hwnd, NULL, FALSE);
             return 0;
 
         case WM_PAINT: {
@@ -448,6 +1237,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
             if (PtInRect(&g_creditRect, pt)) {
                 ShellExecuteW(hwnd, L"open", L"https://www.iLyk.top", NULL, NULL, SW_SHOWNORMAL);
+            } else if (PtInRect(&g_weatherRect, pt)) {
+                TriggerWeatherRefresh();
             }
             return 0;
         }
@@ -476,19 +1267,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
 
-        case WM_COMMAND:
-            switch (LOWORD(wParam)) {
+        case WM_COMMAND: {
+            WORD id = LOWORD(wParam);
+            if (id == IDM_CITY_AUTO) {
+                g_autoIp = TRUE;
+                SavePrefs();
+                TriggerWeatherRefresh();
+            } else if (id == IDM_CITY_PICKER) {
+                OpenCityPickerWindow(hwnd);
+            } else switch (id) {
                 case IDM_FULLSCREEN:    ToggleFullscreen(hwnd); break;
                 case IDM_POWERSAVE:     g_powerSave = !g_powerSave; break;
                 case IDM_TOPMOST:       g_topMost = !g_topMost; ApplyTopMost(hwnd); break;
-                case IDM_FMT24:         g_use24h = !g_use24h; break;
-                case IDM_SECONDS:       g_showSeconds = !g_showSeconds; break;
-                case IDM_THEME_PAPER:   g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 0; break;
-                case IDM_THEME_CELADON: g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 1; break;
-                case IDM_THEME_DUSK:    g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 2; break;
-                case IDM_THEME_OLED:    g_autoNight = 0; g_powerSave = TRUE;  g_themeIdx = 3; break;
-                case IDM_AUTO_DUSK:     g_autoNight = 1; g_powerSave = FALSE; break;
-                case IDM_AUTO_OLED:     g_autoNight = 2; g_powerSave = FALSE; break;
+                case IDM_FMT24:         g_use24h = !g_use24h; SavePrefs(); break;
+                case IDM_SECONDS:       g_showSeconds = !g_showSeconds; SavePrefs(); break;
+                case IDM_SHOW_WEATHER:  g_showWeather = !g_showWeather; SavePrefs(); if (g_showWeather) TriggerWeatherRefresh(); break;
+                case IDM_REFRESH_WX:    TriggerWeatherRefresh(); break;
+                case IDM_THEME_PAPER:   g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 0; SavePrefs(); break;
+                case IDM_THEME_CELADON: g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 1; SavePrefs(); break;
+                case IDM_THEME_DUSK:    g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 2; SavePrefs(); break;
+                case IDM_THEME_OLED:    g_autoNight = 0; g_powerSave = TRUE;  g_themeIdx = 3; SavePrefs(); break;
+                case IDM_AUTO_DUSK:     g_autoNight = 1; g_powerSave = FALSE; SavePrefs(); break;
+                case IDM_AUTO_OLED:     g_autoNight = 2; g_powerSave = FALSE; SavePrefs(); break;
                 case IDM_POMO_25:       StartPomodoro(25, FALSE); break;
                 case IDM_POMO_45:       StartPomodoro(45, FALSE); break;
                 case IDM_POMO_15:       StartPomodoro(15, FALSE); break;
@@ -496,13 +1296,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 case IDM_POMO_PAUSE:    TogglePomodoroPause(); break;
                 case IDM_POMO_STOP:     g_pomoActive = FALSE; g_pomoRunning = FALSE; break;
                 case IDM_OPEN_SITE:     ShellExecuteW(hwnd, L"open", L"https://www.iLyk.top", NULL, NULL, SW_SHOWNORMAL); break;
+                case IDM_OPEN_IPSB:     ShellExecuteW(hwnd, L"open", L"https://ip.sb", NULL, NULL, SW_SHOWNORMAL); break;
                 case IDM_EXIT:          DestroyWindow(hwnd); break;
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        }
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_CLOCK);
+            KillTimer(hwnd, TIMER_WEATHER);
+            SavePrefs();
             PostQuitMessage(0);
             return 0;
     }
@@ -513,6 +1317,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
     (void)hPrev; (void)lpCmd;
     SetProcessDPIAware();
     srand((unsigned int)GetTickCount64());
+    InitializeCriticalSection(&g_wxLock);
+    LoadPrefs();
 
     WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -540,5 +1346,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    DeleteCriticalSection(&g_wxLock);
     return (int)msg.wParam;
 }

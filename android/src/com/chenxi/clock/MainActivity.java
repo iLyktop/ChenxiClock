@@ -31,6 +31,13 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ListView;
+import android.widget.NumberPicker;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -40,6 +47,11 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Calendar;
 import java.util.Locale;
 import java.util.Random;
@@ -112,7 +124,36 @@ public class MainActivity extends Activity {
     private boolean showBattery = true;
     private boolean minimalPowerSave = false;
     private int oledBrightnessLevel = 0; // 0=低(0.12), 1=中(0.35), 2=系统自动
-    private int cityIndex = -1;
+    private static class CityRecord {
+        final String country, admin, name, lat, lon, sub;
+        final boolean online;
+        CityRecord(String country, String admin, String name, String lat, String lon, String sub, boolean online) {
+            this.country = country;
+            this.admin = admin;
+            this.name = name;
+            this.lat = lat;
+            this.lon = lon;
+            this.sub = sub;
+            this.online = online;
+        }
+        String fullLabel() {
+            if (country != null && country.equals("中国") && admin != null && admin.length() > 0) {
+                return admin + " · " + name;
+            }
+            if (country != null && country.length() > 0) {
+                return country + " · " + name;
+            }
+            return name;
+        }
+    }
+
+    private final List<CityRecord> cityDb = new ArrayList<>();
+    private final ExecutorService searchExecutor = Executors.newSingleThreadExecutor();
+    private boolean autoIp = true;
+    private String manualCityName = "北京市";
+    private String manualCityLabel = "北京 · 北京市";
+    private String manualLat = "39.9042";
+    private String manualLon = "116.4074";
     private boolean toolbarVisible = true;
     private int lastMinuteDrift = -1;
 
@@ -187,8 +228,8 @@ public class MainActivity extends Activity {
     private final Runnable weatherRefreshTask = new Runnable() {
         @Override
         public void run() {
-            fetchWeatherAsync();
-            handler.postDelayed(this, 20 * 60 * 1000L);
+            fetchWeatherAsync(false);
+            handler.postDelayed(this, 5 * 60 * 1000L);
         }
     };
 
@@ -211,6 +252,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        loadCityDbFromAssets();
         loadPrefs();
 
         Window window = getWindow();
@@ -247,8 +289,16 @@ public class MainActivity extends Activity {
         showBattery = prefs.getBoolean("showBattery", true);
         minimalPowerSave = prefs.getBoolean("minimalPowerSave", false);
         oledBrightnessLevel = prefs.getInt("oledBrightnessLevel", 0);
-        cityIndex = prefs.getInt("cityIndex", -1);
-        if (cityIndex < -1 || cityIndex >= PRESET_CITIES.length) cityIndex = -1;
+        if (!prefs.getBoolean("geoDefaultV222", false)) {
+            autoIp = true;
+            prefs.edit().putBoolean("autoIp", true).putBoolean("geoDefaultV222", true).apply();
+        } else {
+            autoIp = prefs.getBoolean("autoIp", true);
+        }
+        manualCityName = prefs.getString("manualCityName", "北京市");
+        manualCityLabel = prefs.getString("manualCityLabel", manualCityName);
+        manualLat = prefs.getString("manualLat", "39.9042");
+        manualLon = prefs.getString("manualLon", "116.4074");
         String cachedWeather = prefs.getString("cachedWeather", null);
         if (cachedWeather != null) weatherText = cachedWeather;
     }
@@ -266,7 +316,11 @@ public class MainActivity extends Activity {
             .putBoolean("showBattery", showBattery)
             .putBoolean("minimalPowerSave", minimalPowerSave)
             .putInt("oledBrightnessLevel", oledBrightnessLevel)
-            .putInt("cityIndex", cityIndex)
+            .putBoolean("autoIp", autoIp)
+            .putString("manualCityName", manualCityName)
+            .putString("manualCityLabel", manualCityLabel)
+            .putString("manualLat", manualLat)
+            .putString("manualLon", manualLon)
             .apply();
     }
 
@@ -952,7 +1006,7 @@ public class MainActivity extends Activity {
 
     private void openAboutDialog() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("关于 晨夕时钟 v2.2.1")
+            .setTitle("关于 晨夕时钟 v2.3.0")
             .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、IP 自动定位与手动天气、离线农历。\n\nIP 定位数据来源：IP.SB (https://ip.sb)")
             .setPositiveButton("访问 www.iLyk.top", (d, w) -> openWebsite())
             .setNegativeButton("关闭", (d, w) -> {
@@ -997,36 +1051,317 @@ public class MainActivity extends Activity {
             .show();
     }
 
+    private void loadCityDbFromAssets() {
+        cityDb.clear();
+        try {
+            BufferedReader br = new BufferedReader(new InputStreamReader(getAssets().open("cities.txt"), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\t");
+                if (parts.length >= 5) {
+                    cityDb.add(new CityRecord(parts[0], parts[1], parts[2], parts[3], parts[4], parts[0] + " · " + parts[1], false));
+                }
+            }
+            br.close();
+        } catch (Exception ignored) {
+        }
+        if (cityDb.isEmpty()) {
+            for (String[] p : PRESET_CITIES) {
+                cityDb.add(new CityRecord("中国", p[0], p[0], p[1], p[2], "内置城市", false));
+            }
+        }
+    }
+
     private String getCurrentCityLabel() {
-        if (cityIndex == -1) {
+        if (autoIp) {
             String cached = prefs.getString("ipCityName", "");
             return cached.length() > 0 ? ("自动 · " + cached) : "自动定位";
         }
-        return PRESET_CITIES[cityIndex][0];
+        return manualCityLabel != null && manualCityLabel.length() > 0 ? manualCityLabel : manualCityName;
+    }
+
+    private void applyManualCitySelection(CityRecord rec) {
+        autoIp = false;
+        manualCityName = rec.name;
+        manualCityLabel = rec.fullLabel();
+        manualLat = rec.lat;
+        manualLon = rec.lon;
+        savePrefs();
+        weatherText = manualCityName + " · 更新中…";
+        updateInfoPill();
+        fetchWeatherAsync(true);
+        if (powerSaveMode) scheduleToolbarHide();
     }
 
     private void openCityPicker() {
-        String[] names = new String[PRESET_CITIES.length + 1];
-        names[0] = "自动定位（IP 归属地）";
-        for (int i = 0; i < PRESET_CITIES.length; i++) {
-            names[i + 1] = PRESET_CITIES[i][0];
+        // Build 3-level tree from cityDb
+        final List<String> countries = new ArrayList<>();
+        final Map<String, List<String>> adminMap = new LinkedHashMap<>();
+        final Map<String, List<CityRecord>> cityMap = new LinkedHashMap<>();
+        for (CityRecord r : cityDb) {
+            if (!adminMap.containsKey(r.country)) {
+                countries.add(r.country);
+                adminMap.put(r.country, new ArrayList<>());
+            }
+            List<String> admins = adminMap.get(r.country);
+            if (!admins.contains(r.admin)) admins.add(r.admin);
+            String key = r.country + "|" + r.admin;
+            if (!cityMap.containsKey(key)) cityMap.put(key, new ArrayList<>());
+            cityMap.get(key).add(r);
         }
-        int checkedIdx = (cityIndex == -1) ? 0 : (cityIndex + 1);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("选择天气城市")
-            .setSingleChoiceItems(names, checkedIdx, (dialog, which) -> {
-                cityIndex = (which == 0) ? -1 : (which - 1);
-                savePrefs();
+
+        final float d = getResources().getDisplayMetrics().density;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding((int) (16 * d), (int) (10 * d), (int) (16 * d), (int) (6 * d));
+
+        // 1. Top Auto-IP button
+        Button btnAuto = new Button(this);
+        btnAuto.setAllCaps(false);
+        btnAuto.setText(autoIp ? "✓ 自动定位（IP 归属地 · 当前已启用）" : "自动定位（IP 归属地）");
+        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        autoLp.bottomMargin = (int) (10 * d);
+        root.addView(btnAuto, autoLp);
+
+        // 2. Live search EditText
+        final EditText etSearch = new EditText(this);
+        etSearch.setHint("搜索全球城市 / 区县（中英文均可）…");
+        etSearch.setSingleLine(true);
+        etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        searchLp.bottomMargin = (int) (8 * d);
+        root.addView(etSearch, searchLp);
+
+        // 3. Search results ListView (hidden when query is empty)
+        final List<CityRecord> searchMatches = new ArrayList<>();
+        final List<String> searchLabels = new ArrayList<>();
+        final ArrayAdapter<String> searchAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, searchLabels);
+        final ListView lvResults = new ListView(this);
+        lvResults.setAdapter(searchAdapter);
+        lvResults.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lvLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, (int) (210 * d));
+        root.addView(lvResults, lvLp);
+
+        // 4. 3-column NumberPicker wheel container
+        final LinearLayout wheelContainer = new LinearLayout(this);
+        wheelContainer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] headers = {"国家 / 地区", "省 / 州", "城市 / 区县"};
+        for (String h : headers) {
+            TextView tv = new TextView(this);
+            tv.setText(h);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tv.setAlpha(0.75f);
+            headerRow.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        wheelContainer.addView(headerRow);
+
+        LinearLayout pickerRow = new LinearLayout(this);
+        pickerRow.setOrientation(LinearLayout.HORIZONTAL);
+        final NumberPicker npCountry = new NumberPicker(this);
+        final NumberPicker npAdmin = new NumberPicker(this);
+        final NumberPicker npCity = new NumberPicker(this);
+        NumberPicker[] nps = {npCountry, npAdmin, npCity};
+        for (NumberPicker np : nps) {
+            np.setDescendantFocusability(NumberPicker.FOCUS_BLOCK_DESCENDANTS);
+            np.setWrapSelectorWheel(false);
+            pickerRow.addView(np, new LinearLayout.LayoutParams(0, (int) (175 * d), 1f));
+        }
+        wheelContainer.addView(pickerRow);
+        root.addView(wheelContainer);
+
+        // Helper to safely set NumberPicker displayed values
+        final Runnable syncCityWheel = new Runnable() {
+            @Override
+            public void run() {
+                String co = countries.get(npCountry.getValue());
+                List<String> admins = adminMap.get(co);
+                String ad = admins.get(npAdmin.getValue());
+                List<CityRecord> cities = cityMap.get(co + "|" + ad);
+                String[] cNames = new String[cities.size()];
+                for (int i = 0; i < cities.size(); i++) cNames[i] = cities.get(i).name;
+                npCity.setDisplayedValues(null);
+                npCity.setMinValue(0);
+                npCity.setMaxValue(Math.max(0, cNames.length - 1));
+                npCity.setDisplayedValues(cNames);
+                npCity.setValue(0);
+            }
+        };
+
+        final Runnable syncAdminWheel = new Runnable() {
+            @Override
+            public void run() {
+                String co = countries.get(npCountry.getValue());
+                List<String> admins = adminMap.get(co);
+                String[] aNames = admins.toArray(new String[0]);
+                npAdmin.setDisplayedValues(null);
+                npAdmin.setMinValue(0);
+                npAdmin.setMaxValue(Math.max(0, aNames.length - 1));
+                npAdmin.setDisplayedValues(aNames);
+                npAdmin.setValue(0);
+                syncCityWheel.run();
+            }
+        };
+
+        npCountry.setMinValue(0);
+        npCountry.setMaxValue(Math.max(0, countries.size() - 1));
+        npCountry.setDisplayedValues(countries.toArray(new String[0]));
+
+        // Pre-position wheel to current manualCityName if found
+        int initCo = 0, initAd = 0, initCi = 0;
+        for (CityRecord r : cityDb) {
+            if (r.name.equals(manualCityName)) {
+                initCo = Math.max(0, countries.indexOf(r.country));
+                List<String> adL = adminMap.get(countries.get(initCo));
+                initAd = Math.max(0, adL.indexOf(r.admin));
+                List<CityRecord> cL = cityMap.get(countries.get(initCo) + "|" + adL.get(initAd));
+                for (int k = 0; k < cL.size(); k++) {
+                    if (cL.get(k).name.equals(manualCityName)) { initCi = k; break; }
+                }
+                break;
+            }
+        }
+        npCountry.setValue(initCo);
+        syncAdminWheel.run();
+        npAdmin.setValue(initAd);
+        syncCityWheel.run();
+        if (initCi <= npCity.getMaxValue()) npCity.setValue(initCi);
+
+        npCountry.setOnValueChangedListener((picker, oldVal, newVal) -> syncAdminWheel.run());
+        npAdmin.setOnValueChangedListener((picker, oldVal, newVal) -> syncCityWheel.run());
+
+        final AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("选择天气地区")
+            .setView(root)
+            .setPositiveButton("确认选择", (d1, w1) -> {
+                String co = countries.get(npCountry.getValue());
+                String ad = adminMap.get(co).get(npAdmin.getValue());
+                List<CityRecord> list = cityMap.get(co + "|" + ad);
+                if (list != null && !list.isEmpty()) {
+                    int idx = Math.min(npCity.getValue(), list.size() - 1);
+                    applyManualCitySelection(list.get(idx));
+                }
+            })
+            .setNegativeButton("取消", (d1, w1) -> {
+                if (powerSaveMode) scheduleToolbarHide();
+            })
+            .create();
+
+        btnAuto.setOnClickListener(v -> {
+            autoIp = true;
+            savePrefs();
+            dialog.dismiss();
+            updateInfoPill();
+            fetchWeatherAsync(true);
+            if (powerSaveMode) scheduleToolbarHide();
+        });
+
+        lvResults.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < searchMatches.size()) {
+                CityRecord picked = searchMatches.get(position);
                 dialog.dismiss();
-                if (cityIndex != -1) weatherText = PRESET_CITIES[cityIndex][0] + " · 更新中…";
-                updateInfoPill();
-                fetchWeatherAsync(cityIndex == -1);
-                if (powerSaveMode) scheduleToolbarHide();
-            })
-            .setNegativeButton("取消", (dialog, which) -> {
-                if (powerSaveMode) scheduleToolbarHide();
-            })
-            .show();
+                applyManualCitySelection(picked);
+            }
+        });
+
+        final int[] searchSeq = {0};
+        final Runnable[] pendingOnline = {null};
+        etSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                final String q = s == null ? "" : s.toString().trim();
+                if (pendingOnline[0] != null) handler.removeCallbacks(pendingOnline[0]);
+                if (q.length() == 0) {
+                    lvResults.setVisibility(View.GONE);
+                    wheelContainer.setVisibility(View.VISIBLE);
+                    return;
+                }
+                wheelContainer.setVisibility(View.GONE);
+                lvResults.setVisibility(View.VISIBLE);
+
+                final String ql = q.toLowerCase(Locale.ROOT);
+                final List<CityRecord> local = new ArrayList<>();
+                for (CityRecord r : cityDb) {
+                    if (r.name.toLowerCase(Locale.ROOT).contains(ql)
+                        || r.admin.toLowerCase(Locale.ROOT).contains(ql)
+                        || r.country.toLowerCase(Locale.ROOT).contains(ql)) {
+                        local.add(r);
+                        if (local.size() >= 12) break;
+                    }
+                }
+                searchMatches.clear();
+                searchLabels.clear();
+                for (CityRecord r : local) {
+                    searchMatches.add(r);
+                    searchLabels.add(r.name + "  (" + r.sub + " · 内置)");
+                }
+                searchAdapter.notifyDataSetChanged();
+
+                if (q.length() < 2) return;
+                final int mySeq = ++searchSeq[0];
+                pendingOnline[0] = () -> searchExecutor.execute(() -> {
+                    final List<CityRecord> onlineList = new ArrayList<>();
+                    try {
+                        String url = "https://geocoding-api.open-meteo.com/v1/search?name="
+                            + URLEncoder.encode(q, "UTF-8") + "&count=6&language=zh&format=json";
+                        JSONObject resp = new JSONObject(httpGet(url));
+                        JSONArray arr = resp.optJSONArray("results");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject g = arr.getJSONObject(i);
+                                String name = g.optString("name", "");
+                                if (name.length() == 0 || !g.has("latitude") || !g.has("longitude")) continue;
+                                double glat = g.getDouble("latitude");
+                                double glon = g.getDouble("longitude");
+                                String country = g.optString("country", "");
+                                String admin1 = g.optString("admin1", "");
+                                String sub = country;
+                                if (admin1.length() > 0 && !admin1.equals(name)) {
+                                    sub = sub.length() > 0 ? (sub + " · " + admin1) : admin1;
+                                }
+                                onlineList.add(new CityRecord(country, admin1, name,
+                                    String.valueOf(glat), String.valueOf(glon),
+                                    sub.length() > 0 ? sub : "全球地区", true));
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    handler.post(() -> {
+                        if (mySeq != searchSeq[0] || !dialog.isShowing()) return;
+                        for (CityRecord g : onlineList) {
+                            boolean dup = false;
+                            double glat = Double.parseDouble(g.lat);
+                            double glon = Double.parseDouble(g.lon);
+                            for (CityRecord ex : searchMatches) {
+                                if (ex.name.equals(g.name)) { dup = true; break; }
+                                try {
+                                    if (Math.abs(Double.parseDouble(ex.lat) - glat) < 0.15
+                                        && Math.abs(Double.parseDouble(ex.lon) - glon) < 0.15) {
+                                        dup = true; break;
+                                    }
+                                } catch (Exception ignored2) {}
+                            }
+                            if (!dup) {
+                                searchMatches.add(g);
+                                searchLabels.add(g.name + "  (" + g.sub + " · 在线)");
+                            }
+                        }
+                        searchAdapter.notifyDataSetChanged();
+                    });
+                });
+                handler.postDelayed(pendingOnline[0], 350);
+            }
+        });
+
+        dialog.show();
     }
 
     /* =====================================================================
@@ -1226,8 +1561,10 @@ public class MainActivity extends Activity {
     }
 
     private void fetchWeatherAsync(final boolean showSubtleHint) {
-        final int targetIdx = cityIndex;
-        final boolean isAuto = (targetIdx == -1);
+        final boolean isAuto = autoIp;
+        final String targetName = manualCityName;
+        final String targetLat = manualLat;
+        final String targetLon = manualLon;
         if (showSubtleHint) {
             setLocStatusText(isAuto ? "正在更新位置…" : "正在更新天气…");
         }
@@ -1244,14 +1581,14 @@ public class MainActivity extends Activity {
                         lat = loc[1];
                         lon = loc[2];
                     } else {
-                        cityName = PRESET_CITIES[0][0];
-                        lat = PRESET_CITIES[0][1];
-                        lon = PRESET_CITIES[0][2];
+                        cityName = "北京市";
+                        lat = "39.9042";
+                        lon = "116.4074";
                     }
                 } else {
-                    cityName = PRESET_CITIES[targetIdx][0];
-                    lat = PRESET_CITIES[targetIdx][1];
-                    lon = PRESET_CITIES[targetIdx][2];
+                    cityName = targetName;
+                    lat = targetLat;
+                    lon = targetLon;
                 }
 
                 try {
@@ -1398,7 +1735,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(clockTicker);
         handler.post(clockTicker);
         long now = System.currentTimeMillis();
-        if (cityIndex == -1 && (now - lastResumeRefreshMs > 8000L)) {
+        if (autoIp && (now - lastResumeRefreshMs > 8000L)) {
             lastResumeRefreshMs = now;
             fetchWeatherAsync(true);
         }
@@ -1419,6 +1756,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         executor.shutdownNow();
+        searchExecutor.shutdownNow();
         super.onDestroy();
     }
 }

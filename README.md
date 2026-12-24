@@ -6,13 +6,13 @@
 
 ---
 
-## 直接体验与下载（v2.2.1）
+## 直接体验与下载（v2.3.0）
 
 | 平台 | 体验 / 下载链接 | 说明 |
 | --- | --- | --- |
 | **网页版 (Web)** | [在线体验晨夕时钟](https://www.ilyk.top/tools/time/) | 无需安装，浏览器直接打开即用（源码见 [`web/index.html`](web/index.html)） |
-| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.1/ChenxiClock_Native.apk) | 纯原生 Java（约 73 KB），支持 Android 7.0+（含安卓 9） |
-| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.1/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 293 KB），支持 Win 7/8/10/11 |
+| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.3.0/ChenxiClock_Native.apk) | 纯原生 Java（约 85 KB），支持 Android 7.0+（含安卓 9） |
+| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.3.0/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 471 KB），支持 Win 7/8/10/11 |
 
 👉 查看全部版本：[GitHub Releases](https://github.com/iLyktop/ChenxiClock/releases)
 
@@ -59,3 +59,16 @@ windows/   纯原生 Win32 C 源码与图标资源（使用 x86_64-w64-mingw32-g
 ### 开源协议
 
 基于 [MIT License](LICENSE) 开源。
+
+
+## 更新日志
+
+### v2.3.0（三端同步：三级联动滚轮 + 全球混合城市搜索）
+- **三端统一离线中文城市库**：内置覆盖全国 34 个省级行政区及 15 个热门海外国家/地区共 247 个常用城市与区县，零延迟离线可选。
+- **混合全球搜索**：搜索框优先匹配内置中文城市库，同时实时接入 Open-Meteo Geocoding API 补充全球任意县城与海外城市（自动去重，中英文皆可搜）。
+- **三端原生交互适配**：
+  - **网页端**：弹窗内集成 iOS 风格三列联动滚轮（`国家/地区｜省/州｜城市`）+ 实时搜索框。
+  - **Android 原生端**（`v2.3.0` / `versionCode 10`）：原生三列并排 `NumberPicker` 滚轮 + 实时搜索列表，兼容 Android 9+。
+  - **Windows 原生端**：原生 Win32 地区选择窗口，支持三级联动下拉框 + 本地/联网全球搜索。
+- 默认保持 **自动定位（IP 归属地，IP.SB）**，三端均调整为 **每 5 分钟后台静默刷新**位置与天气（stale-while-revalidate）。
+
