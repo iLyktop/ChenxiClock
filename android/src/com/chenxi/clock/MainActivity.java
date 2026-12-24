@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     private boolean showBattery = true;
     private boolean minimalPowerSave = false;
     private int oledBrightnessLevel = 0; // 0=低(0.12), 1=中(0.35), 2=系统自动
-    private int cityIndex = 0;
+    private int cityIndex = -1;
     private boolean toolbarVisible = true;
     private int lastMinuteDrift = -1;
 
@@ -245,8 +245,8 @@ public class MainActivity extends Activity {
         showBattery = prefs.getBoolean("showBattery", true);
         minimalPowerSave = prefs.getBoolean("minimalPowerSave", false);
         oledBrightnessLevel = prefs.getInt("oledBrightnessLevel", 0);
-        cityIndex = prefs.getInt("cityIndex", 0);
-        if (cityIndex < 0 || cityIndex >= PRESET_CITIES.length) cityIndex = 0;
+        cityIndex = prefs.getInt("cityIndex", -1);
+        if (cityIndex < -1 || cityIndex >= PRESET_CITIES.length) cityIndex = -1;
         String cachedWeather = prefs.getString("cachedWeather", null);
         if (cachedWeather != null) weatherText = cachedWeather;
     }
@@ -833,7 +833,7 @@ public class MainActivity extends Activity {
         final String[] options = {
             "番茄钟" + pomoStatus,
             "主题与自动夜间 " + autoStatus,
-            "切换天气城市（" + PRESET_CITIES[cityIndex][0] + "）",
+            "切换天气城市（" + getCurrentCityLabel() + "）",
             "时钟显示设置",
             "关于 · www.iLyk.top"
         };
@@ -936,8 +936,8 @@ public class MainActivity extends Activity {
 
     private void openAboutDialog() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("关于 晨夕时钟 v2.1.1")
-            .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、实时天气与离线农历。")
+            .setTitle("关于 晨夕时钟 v2.2.0")
+            .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、IP 自动定位与手动天气、离线农历。\n\nIP 定位数据来源：IPOK (https://ipok.io)")
             .setPositiveButton("访问 www.iLyk.top", (d, w) -> openWebsite())
             .setNegativeButton("关闭", (d, w) -> {
                 if (powerSaveMode) scheduleToolbarHide();
@@ -981,20 +981,30 @@ public class MainActivity extends Activity {
             .show();
     }
 
-    private void openCityPicker() {
-        String[] names = new String[PRESET_CITIES.length];
-        for (int i = 0; i < PRESET_CITIES.length; i++) {
-            names[i] = PRESET_CITIES[i][0];
+    private String getCurrentCityLabel() {
+        if (cityIndex == -1) {
+            String cached = prefs.getString("ipCityName", "");
+            return cached.length() > 0 ? ("自动 · " + cached) : "自动定位";
         }
+        return PRESET_CITIES[cityIndex][0];
+    }
+
+    private void openCityPicker() {
+        String[] names = new String[PRESET_CITIES.length + 1];
+        names[0] = "自动定位（IP 归属地）";
+        for (int i = 0; i < PRESET_CITIES.length; i++) {
+            names[i + 1] = PRESET_CITIES[i][0];
+        }
+        int checkedIdx = (cityIndex == -1) ? 0 : (cityIndex + 1);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("选择天气城市")
-            .setSingleChoiceItems(names, cityIndex, (dialog, which) -> {
-                cityIndex = which;
+            .setSingleChoiceItems(names, checkedIdx, (dialog, which) -> {
+                cityIndex = (which == 0) ? -1 : (which - 1);
                 savePrefs();
                 dialog.dismiss();
-                weatherText = names[cityIndex] + " · 更新中…";
+                weatherText = (cityIndex == -1) ? "正在通过 IP 定位…" : (PRESET_CITIES[cityIndex][0] + " · 更新中…");
                 updateInfoPill();
-                fetchWeatherAsync();
+                fetchWeatherAsync(cityIndex == -1);
                 if (powerSaveMode) scheduleToolbarHide();
             })
             .setNegativeButton("取消", (dialog, which) -> {
@@ -1120,13 +1130,98 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String[] resolveIpLocationBlocking(boolean forceRefresh) {
+        long now = System.currentTimeMillis();
+        long lastTs = prefs.getLong("ipUpdatedAt", 0L);
+        String cName = prefs.getString("ipCityName", "");
+        String cLat = prefs.getString("ipLat", "");
+        String cLon = prefs.getString("ipLon", "");
+        if (!forceRefresh && cLat.length() > 0 && cLon.length() > 0 && (now - lastTs) < 12L * 3600L * 1000L) {
+            return new String[]{cName.length() > 0 ? cName : "当前位置", cLat, cLon};
+        }
+
+        // 1. ipok.io (fast=1 uses cache/free sources)
+        try {
+            JSONObject root = new JSONObject(httpGet("https://ipok.io/api/ip?fast=1"));
+            JSONObject geo = root.optJSONObject("geo");
+            if (geo != null && geo.has("lat") && geo.has("lon") && !geo.isNull("lat") && !geo.isNull("lon")) {
+                String name = geo.optString("city", "");
+                if (name.length() == 0) name = geo.optString("region", "");
+                if (name.length() == 0) name = geo.optString("country", "当前位置");
+                String lat = String.valueOf(geo.getDouble("lat"));
+                String lon = String.valueOf(geo.getDouble("lon"));
+                prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                return new String[]{name, lat, lon};
+            }
+        } catch (Exception ignored) {
+        }
+
+        // 2. ipwho.is fallback
+        try {
+            JSONObject root = new JSONObject(httpGet("https://ipwho.is/"));
+            if (root.optBoolean("success", true) && root.has("latitude") && root.has("longitude")) {
+                String name = root.optString("city", "");
+                if (name.length() == 0) name = root.optString("region", "");
+                if (name.length() == 0) name = root.optString("country", "当前位置");
+                String lat = String.valueOf(root.getDouble("latitude"));
+                String lon = String.valueOf(root.getDouble("longitude"));
+                prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                return new String[]{name, lat, lon};
+            }
+        } catch (Exception ignored) {
+        }
+
+        // 3. geojs.io fallback
+        try {
+            JSONObject root = new JSONObject(httpGet("https://get.geojs.io/v1/ip/geo.json"));
+            String lat = root.optString("latitude", "");
+            String lon = root.optString("longitude", "");
+            if (lat.length() > 0 && lon.length() > 0) {
+                String name = root.optString("city", "");
+                if (name.length() == 0) name = root.optString("region", "");
+                if (name.length() == 0) name = root.optString("country", "当前位置");
+                prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                return new String[]{name, lat, lon};
+            }
+        } catch (Exception ignored) {
+        }
+
+        return null;
+    }
+
     private void fetchWeatherAsync() {
-        final String cityName = PRESET_CITIES[cityIndex][0];
-        final String lat = PRESET_CITIES[cityIndex][1];
-        final String lon = PRESET_CITIES[cityIndex][2];
+        fetchWeatherAsync(false);
+    }
+
+    private void fetchWeatherAsync(final boolean forceIpRefresh) {
+        final int targetIdx = cityIndex;
         executor.execute(new Runnable() {
             @Override
             public void run() {
+                String cityName;
+                String lat;
+                String lon;
+                boolean isAuto = (targetIdx == -1);
+                if (isAuto) {
+                    String[] loc = resolveIpLocationBlocking(forceIpRefresh);
+                    if (loc != null) {
+                        cityName = loc[0];
+                        lat = loc[1];
+                        lon = loc[2];
+                    } else {
+                        cityName = PRESET_CITIES[0][0];
+                        lat = PRESET_CITIES[0][1];
+                        lon = PRESET_CITIES[0][2];
+                    }
+                } else {
+                    cityName = PRESET_CITIES[targetIdx][0];
+                    lat = PRESET_CITIES[targetIdx][1];
+                    lon = PRESET_CITIES[targetIdx][2];
+                }
+
                 try {
                     String url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat
                         + "&longitude=" + lon
@@ -1150,7 +1245,8 @@ public class MainActivity extends Activity {
                         }
                     }
 
-                    final String result = cityName + " · " + cond + " " + temp + "°C" + range;
+                    String prefix = isAuto ? ("自动 · " + cityName) : cityName;
+                    final String result = prefix + " · " + cond + " " + temp + "°C" + range;
                     prefs.edit().putString("cachedWeather", result).apply();
                     handler.post(new Runnable() {
                         @Override
@@ -1160,11 +1256,12 @@ public class MainActivity extends Activity {
                         }
                     });
                 } catch (Exception e) {
+                    final String fallbackName = cityName;
                     handler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (weatherText.contains("加载中") || weatherText.contains("更新中")) {
-                                weatherText = cityName + " · 离线";
+                            if (weatherText.contains("加载中") || weatherText.contains("更新中") || weatherText.contains("定位")) {
+                                weatherText = fallbackName + " · 离线";
                                 updateInfoPill();
                             }
                         }

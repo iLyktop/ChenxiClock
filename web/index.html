@@ -472,6 +472,7 @@
       <div class="menu-group-label">关于与下载</div>
       <a class="menu-item" href="https://www.iLyk.top" target="_blank" rel="noopener noreferrer"><span>由iLyk.top 开发制作 · www.iLyk.top</span><span>↗</span></a>
       <a class="menu-item" href="https://github.com/iLyktop/ChenxiClock/releases" target="_blank" rel="noopener noreferrer"><span>下载 Android / Windows 原生版</span><span>↗</span></a>
+      <a class="menu-item" href="https://ipok.io" target="_blank" rel="noopener noreferrer"><span>IP 定位数据来源：IPOK</span><span>↗</span></a>
     </div>
   </div>
 
@@ -511,7 +512,8 @@
         showWeather: true,
         showQuote: true,
         minimalPowerSave: false,
-        cityIndex: 0,
+        cityIndex: -1,
+        ipGeo: null,
         cachedWeather: ''
       };
       var prefs = {};
@@ -708,22 +710,93 @@
         return '多云';
       }
 
-      function fetchWeather(showMsg) {
-        var c = CITIES[prefs.cityIndex] || CITIES[0];
-        var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + c[1] + '&longitude=' + c[2] +
-          '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1';
-        fetch(url).then(function (r) { return r.json(); }).then(function (d) {
-          var t = Math.round(d.current.temperature_2m);
-          var cond = wmoText(d.current.weather_code);
-          var lo = Math.round(d.daily.temperature_2m_min[0]);
-          var hi = Math.round(d.daily.temperature_2m_max[0]);
-          weatherText = c[0] + ' · ' + cond + ' ' + t + '°C  ' + lo + '°/' + hi + '°';
-          prefs.cachedWeather = weatherText;
+      function fetchJsonTimeout(url, ms) {
+        var ctrl = window.AbortController ? new AbortController() : null;
+        var tid = ctrl ? setTimeout(function () { ctrl.abort(); }, ms) : null;
+        return fetch(url, ctrl ? { signal: ctrl.signal } : {}).then(function (r) {
+          if (tid) clearTimeout(tid);
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        }, function (err) {
+          if (tid) clearTimeout(tid);
+          throw err;
+        });
+      }
+
+      function resolveIpLocation(forceRefresh) {
+        var now = Date.now();
+        if (!forceRefresh && prefs.ipGeo && prefs.ipGeo.lat != null && prefs.ipGeo.lon != null &&
+            (now - (prefs.ipGeo.updatedAt || 0)) < 12 * 3600 * 1000) {
+          return Promise.resolve(prefs.ipGeo);
+        }
+        var providers = [
+          function () {
+            return fetchJsonTimeout('https://ipok.io/api/ip?fast=1', 5000).then(function (d) {
+              var g = d && d.geo;
+              if (g && isFinite(g.lat) && isFinite(g.lon)) {
+                return { name: g.city || g.region || g.country || '当前位置', lat: Number(g.lat), lon: Number(g.lon) };
+              }
+              throw new Error('no coords');
+            });
+          },
+          function () {
+            return fetchJsonTimeout('https://ipwho.is/', 5000).then(function (d) {
+              if (d && d.success !== false && isFinite(d.latitude) && isFinite(d.longitude)) {
+                return { name: d.city || d.region || d.country || '当前位置', lat: Number(d.latitude), lon: Number(d.longitude) };
+              }
+              throw new Error('no coords');
+            });
+          },
+          function () {
+            return fetchJsonTimeout('https://get.geojs.io/v1/ip/geo.json', 5000).then(function (d) {
+              var lat = parseFloat(d && d.latitude), lon = parseFloat(d && d.longitude);
+              if (isFinite(lat) && isFinite(lon)) {
+                return { name: d.city || d.region || d.country || '当前位置', lat: lat, lon: lon };
+              }
+              throw new Error('no coords');
+            });
+          }
+        ];
+        var idx = 0;
+        function next() {
+          if (idx >= providers.length) return Promise.reject(new Error('all ip providers failed'));
+          return providers[idx++]().catch(next);
+        }
+        return next().then(function (geo) {
+          geo.updatedAt = Date.now();
+          prefs.ipGeo = geo;
           save();
-          updateInfoPill();
-          if (showMsg) toast('天气已刷新');
+          return geo;
+        });
+      }
+
+      function fetchWeather(showMsg, forceIp) {
+        var locPromise;
+        if (prefs.cityIndex === -1) {
+          locPromise = resolveIpLocation(Boolean(forceIp)).catch(function () {
+            return { name: CITIES[0][0], lat: CITIES[0][1], lon: CITIES[0][2] };
+          });
+        } else {
+          var c = CITIES[prefs.cityIndex] || CITIES[0];
+          locPromise = Promise.resolve({ name: c[0], lat: c[1], lon: c[2] });
+        }
+        locPromise.then(function (loc) {
+          var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat + '&longitude=' + loc.lon +
+            '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1';
+          return fetchJsonTimeout(url, 6500).then(function (d) {
+            var t = Math.round(d.current.temperature_2m);
+            var cond = wmoText(d.current.weather_code);
+            var lo = Math.round(d.daily.temperature_2m_min[0]);
+            var hi = Math.round(d.daily.temperature_2m_max[0]);
+            var prefix = prefs.cityIndex === -1 ? ('自动 · ' + loc.name) : loc.name;
+            weatherText = prefix + ' · ' + cond + ' ' + t + '°C  ' + lo + '°/' + hi + '°';
+            prefs.cachedWeather = weatherText;
+            save();
+            updateInfoPill();
+            if (showMsg) toast('天气已刷新（' + loc.name + '）');
+          });
         }).catch(function () {
-          if (!prefs.cachedWeather) weatherText = c[0] + ' · 离线';
+          if (!prefs.cachedWeather) weatherText = '天气离线';
           updateInfoPill();
         });
       }
@@ -780,8 +853,23 @@
         if (prefs.powerSaveMode) scheduleHide();
       }
 
-      // Build city chips
+      // Build city chips (Auto IP first, then manual preset cities)
       var cityWrap = $('cityChips');
+      (function () {
+        var autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        autoBtn.className = 'chip';
+        autoBtn.setAttribute('data-city', -1);
+        autoBtn.textContent = '自动定位 (IP)';
+        autoBtn.onclick = function () {
+          prefs.cityIndex = -1;
+          save();
+          weatherText = '正在通过 IP 定位…';
+          applyUI();
+          fetchWeather(true, true);
+        };
+        cityWrap.appendChild(autoBtn);
+      })();
       for (var i = 0; i < CITIES.length; i++) {
         (function (idx) {
           var b = document.createElement('button');
