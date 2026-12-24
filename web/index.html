@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dusk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>晨夕时钟 · www.iLyk.top</title>
+  <meta name="description" content="晨夕时钟网页版：与 Android / Windows 原生版同步的大字号桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、实时天气与离线农历。" />
+  <meta name="theme-color" content="#000000" />
+  <style>
+    :root {
+      --bg: #f4f1ea;
+      --primary: #1d1b18;
+      --secondary: #5c564d;
+      --muted: #8a8378;
+      --accent: #c45d36;
+      --pill-bg: #eae5da;
+      --pill-border: rgba(0, 0, 0, 0.12);
+      --track: rgba(0, 0, 0, 0.10);
+      --modal-bg: #faf8f4;
+      --modal-hover: rgba(0, 0, 0, 0.05);
+    }
+    html[data-theme="celadon"] {
+      --bg: #eef3f1;
+      --primary: #172422;
+      --secondary: #4e615d;
+      --muted: #7c8f8b;
+      --accent: #2c6f66;
+      --pill-bg: #e1eae6;
+      --pill-border: rgba(0, 0, 0, 0.12);
+      --track: rgba(0, 0, 0, 0.10);
+      --modal-bg: #f6faf8;
+      --modal-hover: rgba(0, 0, 0, 0.05);
+    }
+    html[data-theme="dusk"] {
+      --bg: #141311;
+      --primary: #efeae0;
+      --secondary: #b5aea2;
+      --muted: #7d776d;
+      --accent: #db8950;
+      --pill-bg: #22201c;
+      --pill-border: rgba(255, 255, 255, 0.16);
+      --track: rgba(255, 255, 255, 0.12);
+      --modal-bg: #1f1d19;
+      --modal-hover: rgba(255, 255, 255, 0.07);
+    }
+    html[data-theme="oled"] {
+      --bg: #000000;
+      --primary: #e2ddd3;
+      --secondary: #8c867c;
+      --muted: #5c5852;
+      --accent: #d4864f;
+      --pill-bg: #000000;
+      --pill-border: rgba(255, 255, 255, 0.16);
+      --track: rgba(255, 255, 255, 0.12);
+      --modal-bg: #0c0c0c;
+      --modal-hover: rgba(255, 255, 255, 0.08);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans GB", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.35s ease, color 0.3s ease;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    /* Top bar */
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: max(14px, env(safe-area-inset-top)) 18px 10px;
+      transition: opacity 0.28s ease;
+    }
+    .topbar.is-hidden-bar {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .brand {
+      font-size: 15px;
+      font-weight: 500;
+      color: var(--secondary);
+      letter-spacing: 0.04em;
+    }
+    html[data-theme="oled"] .brand { color: var(--muted); }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill-btn {
+      appearance: none;
+      border: 1px solid var(--pill-border);
+      background: var(--pill-bg);
+      color: var(--primary);
+      font-size: 13px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: border-color 0.2s, color 0.2s, opacity 0.2s;
+    }
+    .pill-btn:hover { opacity: 0.85; }
+    .pill-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* Main centered stage */
+    .stage-wrap {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      max-width: 96vw;
+      transition: transform 0.9s ease-out;
+    }
+
+    .date-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: clamp(14px, 2.2vw, 20px);
+      color: var(--secondary);
+      margin-bottom: 10px;
+    }
+    .weekday { color: var(--accent); font-weight: 500; }
+    .lunar { color: var(--muted); font-size: 0.92em; }
+
+    .clock-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      line-height: 0.96;
+      font-variant-numeric: tabular-nums;
+    }
+    .clock-hm {
+      font-weight: 300;
+      font-size: clamp(68px, 22vw, 210px);
+      letter-spacing: -0.015em;
+      color: var(--primary);
+      white-space: nowrap;
+    }
+    .sec-col {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: flex-end;
+      margin-left: 0.14em;
+      margin-bottom: clamp(6px, 1.8vw, 22px);
+    }
+    .clock-period {
+      font-size: clamp(12px, 1.6vw, 18px);
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      color: var(--accent);
+      margin-bottom: 2px;
+    }
+    .clock-sec {
+      font-weight: 300;
+      font-size: clamp(22px, 6.2vw, 62px);
+      color: var(--secondary);
+      line-height: 1;
+    }
+
+    @media (orientation: landscape) and (max-height: 540px) {
+      .clock-hm { font-size: clamp(72px, 34vh, 170px); }
+      .clock-sec { font-size: clamp(22px, 10vh, 52px); }
+    }
+
+    /* 60-second hairline progress track */
+    .minute-track {
+      position: relative;
+      width: min(420px, 72vw);
+      height: 2.5px;
+      background: var(--track);
+      border-radius: 99px;
+      overflow: hidden;
+      margin-top: 16px;
+      margin-bottom: 18px;
+    }
+    .minute-fill {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s linear;
+    }
+
+    /* Pomodoro countdown pill */
+    .pomo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 18px;
+      border-radius: 999px;
+      border: 1px solid var(--accent);
+      background: var(--pill-bg);
+      color: var(--accent);
+      font-size: 15px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      margin-bottom: 14px;
+      cursor: pointer;
+    }
+
+    /* Weather + Battery pill */
+    .info-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      padding: 8px 18px;
+      border-radius: 999px;
+      border: 1px solid var(--pill-border);
+      background: var(--pill-bg);
+      color: var(--secondary);
+      font-size: 14px;
+      margin-bottom: 18px;
+      cursor: pointer;
+    }
+
+    /* Quote */
+    .quote {
+      font-family: Georgia, "Noto Serif SC", "Songti SC", "SimSun", serif;
+      font-size: clamp(14px, 2vw, 18px);
+      line-height: 1.7;
+      color: var(--primary);
+      max-width: min(640px, 86vw);
+      cursor: pointer;
+    }
+    html[data-theme="oled"] .quote { color: var(--secondary); }
+    .quote-src {
+      margin-top: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Bottom credit / hint */
+    .bottom-bar {
+      position: fixed;
+      left: 0; right: 0;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      z-index: 15;
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--muted);
+      pointer-events: none;
+      transition: opacity 0.28s ease;
+    }
+    .bottom-bar a {
+      color: var(--muted);
+      text-decoration: none;
+      opacity: 0.72;
+      pointer-events: auto;
+      padding: 4px 10px;
+    }
+    .bottom-bar a:hover { opacity: 1; text-decoration: underline; }
+    .bottom-hint.is-hidden-bar { opacity: 0; }
+
+    /* Modal menu */
+    .scrim {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(0, 0, 0, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .scrim.open { display: flex; }
+    .modal {
+      width: min(360px, 92vw);
+      max-height: 82vh;
+      overflow-y: auto;
+      background: var(--modal-bg);
+      border: 1px solid var(--pill-border);
+      border-radius: 16px;
+      padding: 18px;
+      color: var(--primary);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    .modal-title {
+      font-size: 16px;
+      font-weight: 600;
+      margin: 0 0 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .modal-close {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 20px;
+      cursor: pointer;
+      padding: 0 4px;
+    }
+    .menu-group-label {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin: 12px 0 6px;
+      letter-spacing: 0.06em;
+    }
+    .menu-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--primary);
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 14px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .menu-item:hover { background: var(--modal-hover); }
+    .menu-item.selected { border-color: var(--accent); color: var(--accent); }
+    .menu-row-inline {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .chip {
+      flex: 1;
+      min-width: 72px;
+      text-align: center;
+      padding: 7px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--pill-border);
+      background: transparent;
+      color: var(--secondary);
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .chip.selected {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 48px;
+      transform: translateX(-50%);
+      z-index: 60;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(20, 19, 17, 0.88);
+      color: #f2ece2;
+      font-size: 13px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    .toast.show { opacity: 1; }
+    .is-hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="brand">晨夕时钟</div>
+    <div class="top-actions">
+      <button class="pill-btn" id="btnPowerSave" type="button">省电</button>
+      <button class="pill-btn" id="btnFullscreen" type="button">全屏</button>
+      <button class="pill-btn" id="btnMenu" type="button">菜单</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap" id="stageWrap">
+    <section class="stage" id="stage">
+      <div class="date-row">
+        <span id="tvDate">----年--月--日</span>
+        <span class="weekday" id="tvWeekday">星期-</span>
+        <span class="lunar" id="tvLunar"></span>
+      </div>
+
+      <div class="clock-row">
+        <div class="clock-hm" id="tvTimeHM">00:00</div>
+        <div class="sec-col" id="secCol">
+          <div class="clock-period is-hidden" id="tvPeriod">AM</div>
+          <div class="clock-sec" id="tvSeconds">00</div>
+        </div>
+      </div>
+
+      <div class="minute-track" id="minuteTrack">
+        <div class="minute-fill" id="minuteFill"></div>
+      </div>
+
+      <div class="pomo-pill is-hidden" id="tvPomo" title="点击暂停/继续">专注 25:00</div>
+
+      <div class="info-pill" id="tvInfoPill" title="点击刷新天气">天气加载中…</div>
+
+      <div class="quote" id="tvQuote" title="点击换一句">慢品人间烟火色，闲观万事岁月长。</div>
+      <div class="quote-src" id="tvQuoteSrc">—— 浮生札记</div>
+    </section>
+  </main>
+
+  <footer class="bottom-bar" id="bottomBar">
+    <a id="tvCredit" href="https://www.iLyk.top" target="_blank" rel="noopener noreferrer">由iLyk.top 开发制作 · www.iLyk.top</a>
+    <span class="bottom-hint is-hidden" id="tvHint">轻触屏幕可显示 / 隐藏按钮</span>
+  </footer>
+
+  <!-- Unified Menu Modal -->
+  <div class="scrim" id="menuScrim">
+    <div class="modal" id="menuModal">
+      <div class="modal-title">
+        <span>晨夕时钟菜单</span>
+        <button class="modal-close" id="menuClose" type="button" aria-label="关闭">&times;</button>
+      </div>
+
+      <div class="menu-group-label">番茄钟</div>
+      <div class="menu-row-inline" style="margin-bottom: 6px;">
+        <button class="chip" type="button" data-pomo="25:0">专注 25分</button>
+        <button class="chip" type="button" data-pomo="45:0">专注 45分</button>
+        <button class="chip" type="button" data-pomo="15:0">短 15分</button>
+        <button class="chip" type="button" data-pomo="5:1">休息 5分</button>
+      </div>
+      <div class="menu-row-inline is-hidden" id="pomoControlsRow">
+        <button class="chip" type="button" id="pomoPauseBtn">暂停 / 继续</button>
+        <button class="chip" type="button" id="pomoStopBtn">关闭番茄钟</button>
+      </div>
+
+      <div class="menu-group-label">主题与自适应自动夜间（06:00–19:00 昼）</div>
+      <div id="themeList">
+        <button class="menu-item" type="button" data-theme-opt="0"><span>宣纸晨光（浅色纸感）</span></button>
+        <button class="menu-item" type="button" data-theme-opt="1"><span>青瓷晴岚（清透浅色）</span></button>
+        <button class="menu-item" type="button" data-theme-opt="2"><span>暮色琥珀（沉静暖暗）</span></button>
+        <button class="menu-item" type="button" data-theme-opt="3"><span>纯黑省电（OLED 纯黑）</span></button>
+        <button class="menu-item" type="button" data-theme-opt="auto1"><span>自适应自动夜间（夜暮色）</span></button>
+        <button class="menu-item" type="button" data-theme-opt="auto2"><span>自适应自动夜间（夜纯黑）</span></button>
+      </div>
+
+      <div class="menu-group-label">天气城市</div>
+      <div class="menu-row-inline" id="cityChips"></div>
+
+      <div class="menu-group-label">显示开关</div>
+      <button class="menu-item" type="button" data-toggle="use24Hour"><span>24 小时制</span><span id="st-use24Hour">开</span></button>
+      <button class="menu-item" type="button" data-toggle="showSeconds"><span>显示秒数与进度条</span><span id="st-showSeconds">开</span></button>
+      <button class="menu-item" type="button" data-toggle="showLunar"><span>显示农历日期</span><span id="st-showLunar">开</span></button>
+      <button class="menu-item" type="button" data-toggle="showWeather"><span>显示实时天气</span><span id="st-showWeather">开</span></button>
+      <button class="menu-item" type="button" data-toggle="showQuote"><span>显示每日一言</span><span id="st-showQuote">开</span></button>
+      <button class="menu-item" type="button" data-toggle="minimalPowerSave"><span>省电模式极简（只看时间日期）</span><span id="st-minimalPowerSave">关</span></button>
+
+      <div class="menu-group-label">关于与下载</div>
+      <a class="menu-item" href="https://www.iLyk.top" target="_blank" rel="noopener noreferrer"><span>由iLyk.top 开发制作 · www.iLyk.top</span><span>↗</span></a>
+      <a class="menu-item" href="https://github.com/iLyktop/ChenxiClock/releases" target="_blank" rel="noopener noreferrer"><span>下载 Android / Windows 原生版</span><span>↗</span></a>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      var KEY = 'chenxi_web_v211';
+      var CITIES = [
+        ['上海', 31.2304, 121.4737], ['北京', 39.9042, 116.4074],
+        ['杭州', 30.2741, 120.1551], ['深圳', 22.5431, 114.0579],
+        ['成都', 30.5728, 104.0668], ['广州', 23.1291, 113.2644],
+        ['南京', 32.0603, 118.7969], ['东京', 35.6762, 139.6503],
+        ['新加坡', 1.3521, 103.8198]
+      ];
+      var QUOTES = [
+        ['醉后不知天在水，满船清梦压星河。', '《题龙阳县青草湖》· 唐温如'],
+        ['行到水穷处，坐看云起时。', '《终南别业》· 王维'],
+        ['人间有味是清欢。', '《浣溪沙》· 苏轼'],
+        ['慢品人间烟火色，闲观万事岁月长。', '浮生札记'],
+        ['万物之中，希望最美；最美之物，永不凋零。', '《肖申克的救赎》'],
+        ['须知少日拏云志，曾许人间第一流。', '《题画》· 吴庆坻'],
+        ['时光恰好，微风不燥，愿你眼中有光。', '拾光集']
+      ];
+      var WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+      var LUNAR_DAYS = ['', '初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
+        '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
+        '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十'];
+
+      var defaults = {
+        themeIndex: 2,
+        autoNightMode: 0,
+        powerSaveMode: false,
+        use24Hour: true,
+        showSeconds: true,
+        showLunar: true,
+        showWeather: true,
+        showQuote: true,
+        minimalPowerSave: false,
+        cityIndex: 0,
+        cachedWeather: ''
+      };
+      var prefs = {};
+      try {
+        var raw = JSON.parse(localStorage.getItem(KEY) || '{}');
+        for (var k in defaults) prefs[k] = raw[k] !== undefined ? raw[k] : defaults[k];
+      } catch (e) {
+        for (var k2 in defaults) prefs[k2] = defaults[k2];
+      }
+      function save() { try { localStorage.setItem(KEY, JSON.stringify(prefs)); } catch (e) {} }
+
+      var weatherText = prefs.cachedWeather || '天气加载中…';
+      var batteryText = '';
+      var pomoActive = false, pomoRunning = false, pomoIsBreak = false, pomoEnd = 0, pomoRem = 0;
+      var lastDriftMin = -1, lastResolved = '';
+      var toolbarVisible = true, hideTimer = null, toastTimer = null;
+
+      function $(id) { return document.getElementById(id); }
+      function toast(msg) {
+        var el = $('toast');
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2200);
+      }
+
+      function resolveTheme(hour) {
+        if (prefs.powerSaveMode) return 'oled';
+        if (prefs.autoNightMode === 1) return (hour >= 6 && hour < 19) ? 'paper' : 'dusk';
+        if (prefs.autoNightMode === 2) return (hour >= 6 && hour < 19) ? 'paper' : 'oled';
+        return ['paper', 'celadon', 'dusk', 'oled'][prefs.themeIndex] || 'dusk';
+      }
+
+      function applyUI() {
+        var now = new Date();
+        var t = resolveTheme(now.getHours());
+        lastResolved = t;
+        document.documentElement.setAttribute('data-theme', t);
+        var isOled = (t === 'oled');
+        var hideExtras = prefs.powerSaveMode && prefs.minimalPowerSave;
+
+        $('btnPowerSave').textContent = prefs.powerSaveMode ? '退出省电' : '省电';
+        $('btnPowerSave').classList.toggle('active', prefs.powerSaveMode);
+        $('secCol').classList.toggle('is-hidden', !prefs.showSeconds && prefs.use24Hour);
+        $('tvSeconds').classList.toggle('is-hidden', !prefs.showSeconds);
+        $('minuteTrack').classList.toggle('is-hidden', !prefs.showSeconds);
+        $('tvLunar').classList.toggle('is-hidden', !prefs.showLunar);
+        $('tvInfoPill').classList.toggle('is-hidden', hideExtras || !prefs.showWeather);
+        $('tvQuote').classList.toggle('is-hidden', hideExtras || !prefs.showQuote);
+        $('tvQuoteSrc').classList.toggle('is-hidden', hideExtras || !prefs.showQuote);
+        $('tvCredit').classList.toggle('is-hidden', isOled);
+        $('tvHint').classList.toggle('is-hidden', !prefs.powerSaveMode);
+        $('tvPomo').classList.toggle('is-hidden', !pomoActive);
+        $('pomoControlsRow').classList.toggle('is-hidden', !pomoActive);
+
+        // Update menu check states
+        var curOpt = prefs.autoNightMode === 1 ? 'auto1' : (prefs.autoNightMode === 2 ? 'auto2' : String(prefs.powerSaveMode ? 3 : prefs.themeIndex));
+        var items = document.querySelectorAll('#themeList .menu-item');
+        for (var i = 0; i < items.length; i++) {
+          items[i].classList.toggle('selected', items[i].getAttribute('data-theme-opt') === curOpt);
+        }
+        var toggles = ['use24Hour', 'showSeconds', 'showLunar', 'showWeather', 'showQuote', 'minimalPowerSave'];
+        for (var j = 0; j < toggles.length; j++) {
+          var key = toggles[j];
+          var sp = $('st-' + key);
+          if (sp) sp.textContent = prefs[key] ? '开' : '关';
+        }
+        var cChips = document.querySelectorAll('#cityChips .chip');
+        for (var c = 0; c < cChips.length; c++) {
+          cChips[c].classList.toggle('selected', parseInt(cChips[c].getAttribute('data-city'), 10) === prefs.cityIndex);
+        }
+        updateInfoPill();
+        if (!isOled) $('stage').style.transform = 'translate3d(0,0,0)';
+      }
+
+      function formatLunar(d) {
+        try {
+          var parts = new Intl.DateTimeFormat('zh-CN-u-ca-chinese', { month: 'long', day: 'numeric' }).formatToParts(d);
+          var m = '', day = 0;
+          for (var i = 0; i < parts.length; i++) {
+            if (parts[i].type === 'month') m = parts[i].value;
+            if (parts[i].type === 'day') day = parseInt(parts[i].value, 10);
+          }
+          return m ? ('农历 ' + m + (LUNAR_DAYS[day] || (day + '日'))) : '';
+        } catch (e) { return ''; }
+      }
+
+      function pad(n) { return n < 10 ? '0' + n : '' + n; }
+
+      function tick() {
+        var now = new Date();
+        var h24 = now.getHours(), m = now.getMinutes(), s = now.getSeconds();
+        var resolved = resolveTheme(h24);
+        if (resolved !== lastResolved) applyUI();
+
+        var dh = h24;
+        if (!prefs.use24Hour) {
+          $('tvPeriod').textContent = h24 >= 12 ? 'PM' : 'AM';
+          $('tvPeriod').classList.remove('is-hidden');
+          dh = h24 % 12 || 12;
+        } else {
+          $('tvPeriod').classList.add('is-hidden');
+        }
+        $('tvTimeHM').textContent = pad(dh) + ':' + pad(m);
+        $('tvSeconds').textContent = pad(s);
+        $('minuteFill').style.width = (((s + now.getMilliseconds() / 1000) / 60) * 100).toFixed(2) + '%';
+        $('tvDate').textContent = now.getFullYear() + '年' + pad(now.getMonth() + 1) + '月' + pad(now.getDate()) + '日';
+        $('tvWeekday').textContent = WEEKDAYS[now.getDay()];
+        if (prefs.showLunar) $('tvLunar').textContent = formatLunar(now);
+
+        if (pomoActive) {
+          var rem = pomoRunning ? Math.max(0, pomoEnd - Date.now()) : pomoRem;
+          if (pomoRunning && rem <= 0) {
+            pomoRunning = false;
+            pomoRem = 0;
+            playChime();
+            if (!pomoIsBreak) {
+              if (confirm('番茄钟完成！要开始 5 分钟休息吗？')) startPomo(5, true);
+              else { pomoActive = false; applyUI(); }
+            } else {
+              if (confirm('休息结束！要开始下一轮 25 分钟专注吗？')) startPomo(25, false);
+              else { pomoActive = false; applyUI(); }
+            }
+          } else {
+            var ts = Math.ceil(rem / 1000);
+            $('tvPomo').textContent = (pomoIsBreak ? '休息 ' : '专注 ') + pad(Math.floor(ts / 60)) + ':' + pad(ts % 60) + (pomoRunning ? '' : ' · 已暂停');
+          }
+        }
+
+        if (resolved === 'oled' && m !== lastDriftMin) {
+          lastDriftMin = m;
+          var dx = Math.round(Math.random() * 24 - 12);
+          var dy = Math.round(Math.random() * 20 - 10);
+          $('stage').style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0)';
+        }
+      }
+
+      function playChime() {
+        try {
+          var Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          var ctx = new Ctx();
+          var osc = ctx.createOscillator();
+          var gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = 660;
+          gain.gain.setValueAtTime(0.18, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.8);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.8);
+        } catch (e) {}
+      }
+
+      function startPomo(mins, isBreak) {
+        pomoIsBreak = isBreak;
+        pomoRem = mins * 60000;
+        pomoEnd = Date.now() + pomoRem;
+        pomoActive = true;
+        pomoRunning = true;
+        applyUI();
+        closeMenu();
+        toast((isBreak ? '休息倒计时 ' : '番茄钟专注 ') + mins + ' 分钟已开始');
+      }
+
+      function togglePomo() {
+        if (!pomoActive) return;
+        if (pomoRunning) {
+          pomoRem = Math.max(0, pomoEnd - Date.now());
+          pomoRunning = false;
+        } else {
+          pomoEnd = Date.now() + pomoRem;
+          pomoRunning = true;
+        }
+        tick();
+      }
+
+      function updateInfoPill() {
+        var s = prefs.showWeather ? weatherText : '';
+        if (batteryText) s = s ? (s + '  ·  ' + batteryText) : batteryText;
+        $('tvInfoPill').textContent = s;
+      }
+
+      function wmoText(code) {
+        if (code === 0) return '晴朗';
+        if (code === 1) return '晴间少云';
+        if (code === 2) return '多云';
+        if (code === 3) return '阴';
+        if (code === 45 || code === 48) return '雾';
+        if (code >= 51 && code <= 57) return '毛毛雨';
+        if (code >= 61 && code <= 67) return '雨';
+        if (code >= 71 && code <= 77) return '雪';
+        if (code >= 80 && code <= 82) return '阵雨';
+        if (code >= 85 && code <= 86) return '阵雪';
+        if (code >= 95) return '雷阵雨';
+        return '多云';
+      }
+
+      function fetchWeather(showMsg) {
+        var c = CITIES[prefs.cityIndex] || CITIES[0];
+        var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + c[1] + '&longitude=' + c[2] +
+          '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1';
+        fetch(url).then(function (r) { return r.json(); }).then(function (d) {
+          var t = Math.round(d.current.temperature_2m);
+          var cond = wmoText(d.current.weather_code);
+          var lo = Math.round(d.daily.temperature_2m_min[0]);
+          var hi = Math.round(d.daily.temperature_2m_max[0]);
+          weatherText = c[0] + ' · ' + cond + ' ' + t + '°C  ' + lo + '°/' + hi + '°';
+          prefs.cachedWeather = weatherText;
+          save();
+          updateInfoPill();
+          if (showMsg) toast('天气已刷新');
+        }).catch(function () {
+          if (!prefs.cachedWeather) weatherText = c[0] + ' · 离线';
+          updateInfoPill();
+        });
+      }
+
+      function fetchQuote(showMsg) {
+        fetch('https://v1.hitokoto.cn/?encode=json').then(function (r) { return r.json(); }).then(function (d) {
+          if (!d || !d.hitokoto) throw new Error();
+          $('tvQuote').textContent = d.hitokoto;
+          var src = [];
+          if (d.from) src.push('《' + d.from + '》');
+          if (d.from_who) src.push(d.from_who);
+          $('tvQuoteSrc').textContent = src.length ? ('—— ' + src.join(' · ')) : '—— 一言';
+        }).catch(function () {
+          var fb = QUOTES[Math.floor(Math.random() * QUOTES.length)];
+          $('tvQuote').textContent = fb[0];
+          $('tvQuoteSrc').textContent = '—— ' + fb[1];
+          if (showMsg) toast('已切换一言（离线库）');
+        });
+      }
+
+      function toggleFullscreen() {
+        var el = document.documentElement;
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+          if (el.requestFullscreen) el.requestFullscreen();
+          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+        } else {
+          if (document.exitFullscreen) document.exitFullscreen();
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        }
+      }
+
+      function setToolbarVisible(v) {
+        toolbarVisible = v;
+        $('topbar').classList.toggle('is-hidden-bar', !v);
+        $('tvHint').classList.toggle('is-hidden-bar', !v);
+      }
+      function scheduleHide() {
+        clearTimeout(hideTimer);
+        if (prefs.powerSaveMode) {
+          hideTimer = setTimeout(function () {
+            if (prefs.powerSaveMode && !$('menuScrim').classList.contains('open')) setToolbarVisible(false);
+          }, 4200);
+        }
+      }
+
+      function openMenu() {
+        clearTimeout(hideTimer);
+        setToolbarVisible(true);
+        applyUI();
+        $('menuScrim').classList.add('open');
+      }
+      function closeMenu() {
+        $('menuScrim').classList.remove('open');
+        if (prefs.powerSaveMode) scheduleHide();
+      }
+
+      // Build city chips
+      var cityWrap = $('cityChips');
+      for (var i = 0; i < CITIES.length; i++) {
+        (function (idx) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'chip';
+          b.setAttribute('data-city', idx);
+          b.textContent = CITIES[idx][0];
+          b.onclick = function () {
+            prefs.cityIndex = idx;
+            save();
+            weatherText = CITIES[idx][0] + ' · 更新中…';
+            applyUI();
+            fetchWeather(true);
+          };
+          cityWrap.appendChild(b);
+        })(i);
+      }
+
+      // Bind events
+      $('btnPowerSave').onclick = function (e) {
+        e.stopPropagation();
+        prefs.powerSaveMode = !prefs.powerSaveMode;
+        save();
+        applyUI();
+        if (prefs.powerSaveMode) {
+          toast('已开启纯黑省电模式，轻触屏幕唤出按钮');
+          scheduleHide();
+        } else {
+          clearTimeout(hideTimer);
+          setToolbarVisible(true);
+        }
+      };
+      $('btnFullscreen').onclick = function (e) { e.stopPropagation(); toggleFullscreen(); };
+      $('btnMenu').onclick = function (e) { e.stopPropagation(); openMenu(); };
+      $('menuClose').onclick = closeMenu;
+      $('menuScrim').onclick = function (e) { if (e.target === $('menuScrim')) closeMenu(); };
+      $('stageWrap').onclick = function () {
+        if (prefs.powerSaveMode) {
+          setToolbarVisible(!toolbarVisible);
+          if (toolbarVisible) scheduleHide();
+        }
+      };
+      $('stageWrap').ondblclick = function () { toggleFullscreen(); };
+      $('tvPomo').onclick = function (e) { e.stopPropagation(); togglePomo(); };
+      $('pomoPauseBtn').onclick = function () { togglePomo(); closeMenu(); };
+      $('pomoStopBtn').onclick = function () { pomoActive = false; pomoRunning = false; applyUI(); closeMenu(); toast('已关闭番茄钟'); };
+      $('tvInfoPill').onclick = function (e) { e.stopPropagation(); fetchWeather(true); };
+      $('tvQuote').onclick = function (e) { e.stopPropagation(); fetchQuote(true); };
+
+      var pomoBtns = document.querySelectorAll('[data-pomo]');
+      for (var p = 0; p < pomoBtns.length; p++) {
+        pomoBtns[p].onclick = function () {
+          var parts = this.getAttribute('data-pomo').split(':');
+          startPomo(parseInt(parts[0], 10), parts[1] === '1');
+        };
+      }
+      var themeBtns = document.querySelectorAll('#themeList .menu-item');
+      for (var th = 0; th < themeBtns.length; th++) {
+        themeBtns[th].onclick = function () {
+          var opt = this.getAttribute('data-theme-opt');
+          if (opt === 'auto1') { prefs.autoNightMode = 1; prefs.powerSaveMode = false; }
+          else if (opt === 'auto2') { prefs.autoNightMode = 2; prefs.powerSaveMode = false; }
+          else {
+            prefs.autoNightMode = 0;
+            prefs.themeIndex = parseInt(opt, 10);
+            prefs.powerSaveMode = (prefs.themeIndex === 3);
+          }
+          save();
+          applyUI();
+          if (prefs.powerSaveMode) scheduleHide();
+          else setToolbarVisible(true);
+        };
+      }
+      var toggleBtns = document.querySelectorAll('[data-toggle]');
+      for (var tg = 0; tg < toggleBtns.length; tg++) {
+        toggleBtns[tg].onclick = function () {
+          var k = this.getAttribute('data-toggle');
+          prefs[k] = !prefs[k];
+          save();
+          applyUI();
+        };
+      }
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'f' || e.key === 'F' || e.key === 'F11') { e.preventDefault(); toggleFullscreen(); }
+        else if (e.key === 'p' || e.key === 'P') { $('btnPowerSave').click(); }
+        else if (e.key === 'Escape') { closeMenu(); }
+        else if (e.key === ' ' && pomoActive) { e.preventDefault(); togglePomo(); }
+      });
+
+      if (navigator.getBattery) {
+        navigator.getBattery().then(function (b) {
+          function upd() {
+            batteryText = '电量 ' + Math.round(b.level * 100) + '%' + (b.charging ? ' 充电中' : '');
+            updateInfoPill();
+          }
+          upd();
+          b.addEventListener('levelchange', upd);
+          b.addEventListener('chargingchange', upd);
+        }).catch(function () {});
+      }
+
+      applyUI();
+      tick();
+      setInterval(tick, 250);
+      fetchWeather(false);
+      fetchQuote(false);
+      setInterval(function () { fetchWeather(false); }, 20 * 60 * 1000);
+    })();
+  </script>
+</body>
+</html>
