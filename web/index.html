@@ -524,7 +524,6 @@
       function save() { try { localStorage.setItem(KEY, JSON.stringify(prefs)); } catch (e) {} }
 
       var weatherText = prefs.cachedWeather || '天气加载中…';
-      var batteryText = '';
       var pomoActive = false, pomoRunning = false, pomoIsBreak = false, pomoEnd = 0, pomoRem = 0;
       var lastDriftMin = -1, lastResolved = '';
       var toolbarVisible = true, hideTimer = null, toastTimer = null;
@@ -691,9 +690,7 @@
       }
 
       function updateInfoPill() {
-        var s = prefs.showWeather ? weatherText : '';
-        if (batteryText) s = s ? (s + '  ·  ' + batteryText) : batteryText;
-        $('tvInfoPill').textContent = s;
+        $('tvInfoPill').textContent = prefs.showWeather ? weatherText : '';
       }
 
       function wmoText(code) {
@@ -874,18 +871,6 @@
         else if (e.key === 'Escape') { closeMenu(); }
         else if (e.key === ' ' && pomoActive) { e.preventDefault(); togglePomo(); }
       });
-
-      if (navigator.getBattery) {
-        navigator.getBattery().then(function (b) {
-          function upd() {
-            batteryText = '电量 ' + Math.round(b.level * 100) + '%' + (b.charging ? ' 充电中' : '');
-            updateInfoPill();
-          }
-          upd();
-          b.addEventListener('levelchange', upd);
-          b.addEventListener('chargingchange', upd);
-        }).catch(function () {});
-      }
 
       applyUI();
       tick();
