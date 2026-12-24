@@ -151,6 +151,8 @@ public class MainActivity extends Activity {
     private TextView tvSeconds;
     private TextView tvPomodoro;
     private TextView tvInfoPill;
+    private TextView tvLocStatus;
+    private long lastResumeRefreshMs = 0L;
     private TextView tvQuote;
     private TextView tvQuoteSource;
     private TextView tvHint;
@@ -508,6 +510,19 @@ public class MainActivity extends Activity {
         pillLp.bottomMargin = dp(18);
         centerStage.addView(tvInfoPill, pillLp);
 
+        // Subtle status hint while silently revalidating IP location / weather
+        tvLocStatus = new TextView(this);
+        tvLocStatus.setText("正在更新位置…");
+        tvLocStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvLocStatus.setAlpha(0.75f);
+        tvLocStatus.setGravity(Gravity.CENTER);
+        tvLocStatus.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lsLp.topMargin = -dp(12);
+        lsLp.bottomMargin = dp(12);
+        centerStage.addView(tvLocStatus, lsLp);
+
         // Daily quote
         tvQuote = new TextView(this);
         tvQuote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
@@ -657,6 +672,7 @@ public class MainActivity extends Activity {
         tvPomodoro.setTextColor(accent);
         tvPomodoro.setBackground(makePill(pillBg, accent, 999f));
         tvInfoPill.setTextColor(secondary);
+        tvLocStatus.setTextColor(muted);
         tvInfoPill.setBackground(makePill(pillBg, pillBorder, 999f));
         tvQuote.setTextColor(isPureBlack ? secondary : primary);
         tvQuoteSource.setTextColor(muted);
@@ -936,8 +952,8 @@ public class MainActivity extends Activity {
 
     private void openAboutDialog() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("关于 晨夕时钟 v2.2.0")
-            .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、IP 自动定位与手动天气、离线农历。\n\nIP 定位数据来源：IPOK (https://ipok.io)")
+            .setTitle("关于 晨夕时钟 v2.2.1")
+            .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、IP 自动定位与手动天气、离线农历。\n\nIP 定位数据来源：IP.SB (https://ip.sb)")
             .setPositiveButton("访问 www.iLyk.top", (d, w) -> openWebsite())
             .setNegativeButton("关闭", (d, w) -> {
                 if (powerSaveMode) scheduleToolbarHide();
@@ -1002,7 +1018,7 @@ public class MainActivity extends Activity {
                 cityIndex = (which == 0) ? -1 : (which - 1);
                 savePrefs();
                 dialog.dismiss();
-                weatherText = (cityIndex == -1) ? "正在通过 IP 定位…" : (PRESET_CITIES[cityIndex][0] + " · 更新中…");
+                if (cityIndex != -1) weatherText = PRESET_CITIES[cityIndex][0] + " · 更新中…";
                 updateInfoPill();
                 fetchWeatherAsync(cityIndex == -1);
                 if (powerSaveMode) scheduleToolbarHide();
@@ -1130,28 +1146,34 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String[] resolveIpLocationBlocking(boolean forceRefresh) {
-        long now = System.currentTimeMillis();
-        long lastTs = prefs.getLong("ipUpdatedAt", 0L);
-        String cName = prefs.getString("ipCityName", "");
-        String cLat = prefs.getString("ipLat", "");
-        String cLon = prefs.getString("ipLon", "");
-        if (!forceRefresh && cLat.length() > 0 && cLon.length() > 0 && (now - lastTs) < 12L * 3600L * 1000L) {
-            return new String[]{cName.length() > 0 ? cName : "当前位置", cLat, cLon};
-        }
+    private void setLocStatusText(final String msg) {
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (tvLocStatus == null) return;
+                boolean hideExtras = powerSaveMode && minimalPowerSave;
+                if (msg != null && msg.length() > 0 && showWeather && !hideExtras) {
+                    tvLocStatus.setText(msg);
+                    tvLocStatus.setVisibility(View.VISIBLE);
+                } else {
+                    tvLocStatus.setVisibility(View.GONE);
+                }
+            }
+        });
+    }
 
-        // 1. ipok.io (fast=1 uses cache/free sources)
+    private String[] resolveIpLocationLive() {
+        // 1. api.ip.sb/geoip (fast, no daily 20-call cap, instant VPN/network switch reflection)
         try {
-            JSONObject root = new JSONObject(httpGet("https://ipok.io/api/ip?fast=1"));
-            JSONObject geo = root.optJSONObject("geo");
-            if (geo != null && geo.has("lat") && geo.has("lon") && !geo.isNull("lat") && !geo.isNull("lon")) {
-                String name = geo.optString("city", "");
-                if (name.length() == 0) name = geo.optString("region", "");
-                if (name.length() == 0) name = geo.optString("country", "当前位置");
-                String lat = String.valueOf(geo.getDouble("lat"));
-                String lon = String.valueOf(geo.getDouble("lon"));
+            JSONObject root = new JSONObject(httpGet("https://api.ip.sb/geoip"));
+            if (root.has("latitude") && root.has("longitude")) {
+                String name = root.optString("city", "");
+                if (name.length() == 0) name = root.optString("region", "");
+                if (name.length() == 0) name = root.optString("country", "当前位置");
+                String lat = String.valueOf(root.getDouble("latitude"));
+                String lon = String.valueOf(root.getDouble("longitude"));
                 prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
-                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", System.currentTimeMillis()).apply();
                 return new String[]{name, lat, lon};
             }
         } catch (Exception ignored) {
@@ -1167,7 +1189,7 @@ public class MainActivity extends Activity {
                 String lat = String.valueOf(root.getDouble("latitude"));
                 String lon = String.valueOf(root.getDouble("longitude"));
                 prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
-                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", System.currentTimeMillis()).apply();
                 return new String[]{name, lat, lon};
             }
         } catch (Exception ignored) {
@@ -1183,30 +1205,40 @@ public class MainActivity extends Activity {
                 if (name.length() == 0) name = root.optString("region", "");
                 if (name.length() == 0) name = root.optString("country", "当前位置");
                 prefs.edit().putString("ipCityName", name).putString("ipLat", lat)
-                    .putString("ipLon", lon).putLong("ipUpdatedAt", now).apply();
+                    .putString("ipLon", lon).putLong("ipUpdatedAt", System.currentTimeMillis()).apply();
                 return new String[]{name, lat, lon};
             }
         } catch (Exception ignored) {
         }
 
+        // 4. Last cached coordinates if offline
+        String cLat = prefs.getString("ipLat", "");
+        String cLon = prefs.getString("ipLon", "");
+        String cName = prefs.getString("ipCityName", "");
+        if (cLat.length() > 0 && cLon.length() > 0) {
+            return new String[]{cName.length() > 0 ? cName : "当前位置", cLat, cLon};
+        }
         return null;
     }
 
     private void fetchWeatherAsync() {
-        fetchWeatherAsync(false);
+        fetchWeatherAsync(true);
     }
 
-    private void fetchWeatherAsync(final boolean forceIpRefresh) {
+    private void fetchWeatherAsync(final boolean showSubtleHint) {
         final int targetIdx = cityIndex;
+        final boolean isAuto = (targetIdx == -1);
+        if (showSubtleHint) {
+            setLocStatusText(isAuto ? "正在更新位置…" : "正在更新天气…");
+        }
         executor.execute(new Runnable() {
             @Override
             public void run() {
                 String cityName;
                 String lat;
                 String lon;
-                boolean isAuto = (targetIdx == -1);
                 if (isAuto) {
-                    String[] loc = resolveIpLocationBlocking(forceIpRefresh);
+                    String[] loc = resolveIpLocationLive();
                     if (loc != null) {
                         cityName = loc[0];
                         lat = loc[1];
@@ -1260,12 +1292,14 @@ public class MainActivity extends Activity {
                     handler.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (weatherText.contains("加载中") || weatherText.contains("更新中") || weatherText.contains("定位")) {
+                            if (weatherText.contains("加载中") || weatherText.contains("更新中")) {
                                 weatherText = fallbackName + " · 离线";
                                 updateInfoPill();
                             }
                         }
                     });
+                } finally {
+                    setLocStatusText("");
                 }
             }
         });
@@ -1363,6 +1397,11 @@ public class MainActivity extends Activity {
         applyBrightness();
         handler.removeCallbacks(clockTicker);
         handler.post(clockTicker);
+        long now = System.currentTimeMillis();
+        if (cityIndex == -1 && (now - lastResumeRefreshMs > 8000L)) {
+            lastResumeRefreshMs = now;
+            fetchWeatherAsync(true);
+        }
     }
 
     @Override

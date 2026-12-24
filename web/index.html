@@ -243,6 +243,17 @@
       margin-bottom: 18px;
       cursor: pointer;
     }
+    .loc-status {
+      margin-top: -12px;
+      margin-bottom: 14px;
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      pointer-events: none;
+    }
+    .loc-status.show { opacity: 0.78; }
 
     /* Quote */
     .quote {
@@ -417,6 +428,7 @@
       <div class="pomo-pill is-hidden" id="tvPomo" title="点击暂停/继续">专注 25:00</div>
 
       <div class="info-pill" id="tvInfoPill" title="点击刷新天气">天气加载中…</div>
+      <div class="loc-status" id="tvLocStatus">正在更新位置…</div>
 
       <div class="quote" id="tvQuote" title="点击换一句">慢品人间烟火色，闲观万事岁月长。</div>
       <div class="quote-src" id="tvQuoteSrc">—— 浮生札记</div>
@@ -472,7 +484,7 @@
       <div class="menu-group-label">关于与下载</div>
       <a class="menu-item" href="https://www.iLyk.top" target="_blank" rel="noopener noreferrer"><span>由iLyk.top 开发制作 · www.iLyk.top</span><span>↗</span></a>
       <a class="menu-item" href="https://github.com/iLyktop/ChenxiClock/releases" target="_blank" rel="noopener noreferrer"><span>下载 Android / Windows 原生版</span><span>↗</span></a>
-      <a class="menu-item" href="https://ipok.io" target="_blank" rel="noopener noreferrer"><span>IP 定位数据来源：IPOK</span><span>↗</span></a>
+      <a class="menu-item" href="https://ip.sb" target="_blank" rel="noopener noreferrer"><span>IP 定位数据来源：IP.SB</span><span>↗</span></a>
     </div>
   </div>
 
@@ -561,6 +573,7 @@
         $('minuteTrack').classList.toggle('is-hidden', !prefs.showSeconds);
         $('tvLunar').classList.toggle('is-hidden', !prefs.showLunar);
         $('tvInfoPill').classList.toggle('is-hidden', hideExtras || !prefs.showWeather);
+        $('tvLocStatus').classList.toggle('is-hidden', hideExtras || !prefs.showWeather);
         $('tvQuote').classList.toggle('is-hidden', hideExtras || !prefs.showQuote);
         $('tvQuoteSrc').classList.toggle('is-hidden', hideExtras || !prefs.showQuote);
         $('tvCredit').classList.toggle('is-hidden', isOled);
@@ -723,18 +736,23 @@
         });
       }
 
-      function resolveIpLocation(forceRefresh) {
-        var now = Date.now();
-        if (!forceRefresh && prefs.ipGeo && prefs.ipGeo.lat != null && prefs.ipGeo.lon != null &&
-            (now - (prefs.ipGeo.updatedAt || 0)) < 12 * 3600 * 1000) {
-          return Promise.resolve(prefs.ipGeo);
+      function setLocStatus(text) {
+        var el = $('tvLocStatus');
+        if (!el) return;
+        if (text) {
+          el.textContent = text;
+          el.classList.add('show');
+        } else {
+          el.classList.remove('show');
         }
+      }
+
+      function resolveIpLocationLive() {
         var providers = [
           function () {
-            return fetchJsonTimeout('https://ipok.io/api/ip?fast=1', 5000).then(function (d) {
-              var g = d && d.geo;
-              if (g && isFinite(g.lat) && isFinite(g.lon)) {
-                return { name: g.city || g.region || g.country || '当前位置', lat: Number(g.lat), lon: Number(g.lon) };
+            return fetchJsonTimeout('https://api.ip.sb/geoip', 5000).then(function (d) {
+              if (d && isFinite(d.latitude) && isFinite(d.longitude)) {
+                return { name: d.city || d.region || d.country || '当前位置', lat: Number(d.latitude), lon: Number(d.longitude) };
               }
               throw new Error('no coords');
             });
@@ -770,34 +788,48 @@
         });
       }
 
-      function fetchWeather(showMsg, forceIp) {
+      var weatherReqSeq = 0;
+      function fetchWeather(showMsg) {
+        var seq = ++weatherReqSeq;
+        var isAuto = (prefs.cityIndex === -1);
         var locPromise;
-        if (prefs.cityIndex === -1) {
-          locPromise = resolveIpLocation(Boolean(forceIp)).catch(function () {
+        if (isAuto) {
+          // Stale-while-revalidate: keep showing cached weather while silently updating IP location
+          setLocStatus('正在更新位置…');
+          locPromise = resolveIpLocationLive().catch(function () {
+            if (prefs.ipGeo && isFinite(prefs.ipGeo.lat) && isFinite(prefs.ipGeo.lon)) {
+              return prefs.ipGeo;
+            }
             return { name: CITIES[0][0], lat: CITIES[0][1], lon: CITIES[0][2] };
           });
         } else {
           var c = CITIES[prefs.cityIndex] || CITIES[0];
+          setLocStatus('正在更新天气…');
           locPromise = Promise.resolve({ name: c[0], lat: c[1], lon: c[2] });
         }
+
         locPromise.then(function (loc) {
           var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat + '&longitude=' + loc.lon +
             '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1';
           return fetchJsonTimeout(url, 6500).then(function (d) {
+            if (seq !== weatherReqSeq) return;
             var t = Math.round(d.current.temperature_2m);
             var cond = wmoText(d.current.weather_code);
             var lo = Math.round(d.daily.temperature_2m_min[0]);
             var hi = Math.round(d.daily.temperature_2m_max[0]);
-            var prefix = prefs.cityIndex === -1 ? ('自动 · ' + loc.name) : loc.name;
+            var prefix = isAuto ? ('自动 · ' + loc.name) : loc.name;
             weatherText = prefix + ' · ' + cond + ' ' + t + '°C  ' + lo + '°/' + hi + '°';
             prefs.cachedWeather = weatherText;
             save();
             updateInfoPill();
-            if (showMsg) toast('天气已刷新（' + loc.name + '）');
+            setLocStatus('');
+            if (showMsg) toast('已更新：' + loc.name);
           });
         }).catch(function () {
+          if (seq !== weatherReqSeq) return;
           if (!prefs.cachedWeather) weatherText = '天气离线';
           updateInfoPill();
+          setLocStatus('');
         });
       }
 
@@ -864,9 +896,8 @@
         autoBtn.onclick = function () {
           prefs.cityIndex = -1;
           save();
-          weatherText = '正在通过 IP 定位…';
           applyUI();
-          fetchWeather(true, true);
+          fetchWeather(true);
         };
         cityWrap.appendChild(autoBtn);
       })();
@@ -966,6 +997,16 @@
       fetchWeather(false);
       fetchQuote(false);
       setInterval(function () { fetchWeather(false); }, 20 * 60 * 1000);
+      var lastVisRefresh = Date.now();
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && prefs.cityIndex === -1 && (Date.now() - lastVisRefresh > 8000)) {
+          lastVisRefresh = Date.now();
+          fetchWeather(false);
+        }
+      });
+      window.addEventListener('online', function () {
+        if (prefs.cityIndex === -1) fetchWeather(false);
+      });
     })();
   </script>
 </body>

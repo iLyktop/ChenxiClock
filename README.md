@@ -6,13 +6,13 @@
 
 ---
 
-## 直接体验与下载（v2.2.0）
+## 直接体验与下载（v2.2.1）
 
 | 平台 | 体验 / 下载链接 | 说明 |
 | --- | --- | --- |
 | **网页版 (Web)** | [在线体验晨夕时钟](https://www.ilyk.top/tools/time/) | 无需安装，浏览器直接打开即用（源码见 [`web/index.html`](web/index.html)） |
-| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.0/ChenxiClock_Native.apk) | 纯原生 Java（约 73 KB），支持 Android 7.0+（含安卓 9） |
-| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.0/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 293 KB），支持 Win 7/8/10/11 |
+| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.1/ChenxiClock_Native.apk) | 纯原生 Java（约 73 KB），支持 Android 7.0+（含安卓 9） |
+| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.2.1/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 293 KB），支持 Win 7/8/10/11 |
 
 👉 查看全部版本：[GitHub Releases](https://github.com/iLyktop/ChenxiClock/releases)
 
@@ -24,7 +24,7 @@
 - **纯黑 OLED 省电模式**：`#000000` 纯黑背景、高对比暖白数字（`#E2DDD3`），每分钟防烧屏微位移，**不强行接管手机系统亮度**。
 - **自适应自动夜间**：可选 `06:00–19:00` 宣纸晨光，夜间自动切换「暮色琥珀」或「纯黑省电」。
 - **内置番茄钟**：支持 25 / 45 / 15 分钟专注与 5 分钟休息，暂停/继续，结束震动或提示音提醒。
-- **IP 自动定位天气 + 手动选城市**：网页版与 Android 版默认通过 IP 自动定位获取实时天气（优先 [IPOK](https://ipok.io)，自动回退 `ipwho.is` / `geojs.io`，内置 12 小时本地缓存），并保留在菜单中随时手动切换城市的权利。
+- **IP 自动定位天气 + 手动选城市**：网页版与 Android 版默认通过 IP 自动定位获取实时天气（优先 [IP.SB](https://ip.sb) `api.ip.sb/geoip`，自动回退 `ipwho.is` / `geojs.io`；采用「先显缓存 + 后台静默更新」策略，切换网络后自动刷新），并保留在菜单中随时手动切换城市的权利。
 - **网页 / Android 专属**：离线农历（ICU `ChineseCalendar` / `Intl`）、Open-Meteo 实时天气、Hitokoto 每日一言、一键全屏（Android 版支持电量显示与屏幕常亮）。
 - **Windows 专属**：一键无边框全屏（双击 / `F11` / `F`，`Esc` 退出）、窗口置顶（`T`）、右键菜单、零外部 DLL 依赖。
 
@@ -52,7 +52,7 @@ windows/   纯原生 Win32 C 源码与图标资源（使用 x86_64-w64-mingw32-g
 
 ### 数据来源致谢
 
-- IP 定位数据来源：[IPOK](https://ipok.io)（`ipwho.is` / `geojs.io` 作为兜底）
+- IP 定位数据来源：[IP.SB](https://ip.sb)（`ipwho.is` / `geojs.io` 作为兜底）
 - 实时天气数据：[Open-Meteo](https://open-meteo.com)
 - 每日一言：[Hitokoto 一言](https://hitokoto.cn)
 
