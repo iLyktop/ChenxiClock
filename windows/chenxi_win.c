@@ -1,5 +1,9 @@
+#define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <initguid.h>
+#include <objbase.h>
+#include <locationapi.h>
 #include <winhttp.h>
 #include <shellapi.h>
 #include <stdio.h>
@@ -28,6 +32,7 @@
 #define IDM_POMO_5B       1023
 #define IDM_POMO_PAUSE    1024
 #define IDM_POMO_STOP     1025
+#define IDM_CITY_GPS      1099
 #define IDM_CITY_AUTO     1100
 #define IDM_CITY_PICKER   1101
 #define IDM_OPEN_SITE     1030
@@ -36,6 +41,7 @@
 
 #define TIMER_CLOCK       1
 #define TIMER_WEATHER     2
+#define TIMER_GPS_PROMPT  3
 #define WM_APP_WX_UPDATE  (WM_APP + 1)
 #define WM_APP_GEO_DONE   (WM_APP + 2)
 
@@ -61,7 +67,12 @@ static BOOL g_showSeconds = TRUE;
 static BOOL g_showWeather = TRUE;
 static int  g_themeIdx = 2;       /* 0=paper, 1=celadon, 2=dusk, 3=oled */
 static int  g_autoNight = 0;      /* 0=manual, 1=auto(paper/dusk), 2=auto(paper/oled) */
-static BOOL g_autoIp = TRUE;      /* TRUE = Auto IP (DEFAULT) */
+static BOOL g_autoIp = TRUE;      /* legacy compat */
+static int  g_locMode = 0;        /* 0=Auto IP, 1=Manual, 2=Precise System Location */
+static BOOL g_gpsPrompted = FALSE;
+static wchar_t g_gpsName[64] = L"";
+static double g_gpsLat = 0.0;
+static double g_gpsLon = 0.0;
 static wchar_t g_manualName[64] = L"北京市";
 static double g_manualLat = 39.9042;
 static double g_manualLon = 116.4074;
@@ -110,7 +121,18 @@ static void LoadPrefs(void) {
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hKey, L"autoIp", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
             g_autoIp = (val != 0);
+            g_locMode = g_autoIp ? 0 : 1;
         }
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"locMode", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
+            if (val <= 2) g_locMode = (int)val;
+        }
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(hKey, L"gpsPrompted", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
+            g_gpsPrompted = (val != 0);
+        }
+        sz = sizeof(g_gpsName);
+        RegQueryValueExW(hKey, L"gpsName", NULL, NULL, (LPBYTE)g_gpsName, &sz);
         sz = sizeof(g_manualName);
         RegQueryValueExW(hKey, L"manualName", NULL, NULL, (LPBYTE)g_manualName, &sz);
         wchar_t numBuf[48];
@@ -137,7 +159,10 @@ static void SavePrefs(void) {
         val = (DWORD)g_use24h;      RegSetValueExW(hKey, L"use24h", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
         val = (DWORD)g_showSeconds; RegSetValueExW(hKey, L"showSeconds", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
         val = (DWORD)g_showWeather; RegSetValueExW(hKey, L"showWeather", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-        val = (DWORD)(g_autoIp ? 1 : 0); RegSetValueExW(hKey, L"autoIp", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)(g_locMode == 0 ? 1 : 0); RegSetValueExW(hKey, L"autoIp", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)g_locMode; RegSetValueExW(hKey, L"locMode", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        val = (DWORD)(g_gpsPrompted ? 1 : 0); RegSetValueExW(hKey, L"gpsPrompted", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        if (g_gpsName[0]) RegSetValueExW(hKey, L"gpsName", 0, REG_SZ, (const BYTE*)g_gpsName, (DWORD)((wcslen(g_gpsName) + 1) * sizeof(wchar_t)));
         RegSetValueExW(hKey, L"manualName", 0, REG_SZ, (const BYTE*)g_manualName, (DWORD)((wcslen(g_manualName) + 1) * sizeof(wchar_t)));
         wchar_t latS[48], lonS[48];
         swprintf(latS, 48, L"%.5f", g_manualLat);
@@ -160,10 +185,10 @@ static void SavePrefs(void) {
 static BOOL WinHttpGetUtf8(const wchar_t* host, const wchar_t* path, char* outBuf, size_t outCap) {
     BOOL ok = FALSE;
     outBuf[0] = '\0';
-    HINTERNET hSession = WinHttpOpen(L"ChenxiClockWin/2.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"ChenxiClockWin/2.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
-        hSession = WinHttpOpen(L"ChenxiClockWin/2.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSession = WinHttpOpen(L"ChenxiClockWin/2.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSession) return FALSE;
@@ -250,16 +275,58 @@ static const wchar_t* WmoToChinese(int code) {
 
 typedef struct {
     LONG seq;
-    BOOL isAuto;
+    int locMode;
     wchar_t name[64];
     double lat;
     double lon;
 } WeatherJob;
 
+static BOOL WinLocationGetCoords(double* outLat, double* outLon) {
+    BOOL ok = FALSE;
+    HRESULT hrInit = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ILocation* pLoc = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_Location, NULL, CLSCTX_INPROC_SERVER, &IID_ILocation, (void**)&pLoc)) && pLoc) {
+        IID reportTypes[1] = { IID_ILatLongReport };
+        ILocation_RequestPermissions(pLoc, NULL, reportTypes, 1, FALSE);
+        ILocationReport* pRep = NULL;
+        if (SUCCEEDED(ILocation_GetReport(pLoc, &IID_ILatLongReport, &pRep)) && pRep) {
+            ILatLongReport* pLL = NULL;
+            if (SUCCEEDED(pRep->lpVtbl->QueryInterface(pRep, &IID_ILatLongReport, (void**)&pLL)) && pLL) {
+                DOUBLE la = 0, lo = 0;
+                if (SUCCEEDED(ILatLongReport_GetLatitude(pLL, &la)) && SUCCEEDED(ILatLongReport_GetLongitude(pLL, &lo)) &&
+                    !isnan(la) && !isnan(lo) && (la != 0.0 || lo != 0.0)) {
+                    *outLat = la;
+                    *outLon = lo;
+                    ok = TRUE;
+                }
+                pLL->lpVtbl->Release(pLL);
+            }
+            pRep->lpVtbl->Release(pRep);
+        }
+        pLoc->lpVtbl->Release(pLoc);
+    }
+    if (SUCCEEDED(hrInit)) CoUninitialize();
+    return ok;
+}
+
+static void ReverseGeocodeWin(double lat, double lon, wchar_t* outName, size_t cap) {
+    outName[0] = L'\0';
+    wchar_t path[256];
+    swprintf(path, 256, L"/data/reverse-geocode-client?latitude=%.4f&longitude=%.4f&localityLanguage=zh", lat, lon);
+    char buf[8192];
+    if (WinHttpGetUtf8(L"api.bigdatacloud.net", path, buf, sizeof(buf))) {
+        char locA[96] = "", cityA[96] = "";
+        JsonGetString(buf, "locality", locA, sizeof(locA));
+        JsonGetString(buf, "city", cityA, sizeof(cityA));
+        const char* pick = locA[0] ? locA : cityA;
+        if (pick[0]) MultiByteToWideChar(CP_UTF8, 0, pick, -1, outName, (int)cap);
+    }
+}
+
 static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
     WeatherJob* job = (WeatherJob*)param;
     LONG mySeq = job->seq;
-    BOOL isAuto = job->isAuto;
+    int effMode = job->locMode;
     wchar_t manualN[64];
     wcsncpy(manualN, job->name, 63);
     manualN[63] = L'\0';
@@ -272,7 +339,29 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
     double lat = 39.9042, lon = 116.4074;
     BOOL gotCoords = FALSE;
 
-    if (isAuto) {
+    if (effMode == 2) {
+        double gla = 0, glo = 0;
+        if (WinLocationGetCoords(&gla, &glo)) {
+            lat = gla;
+            lon = glo;
+            g_gpsLat = gla;
+            g_gpsLon = glo;
+            ReverseGeocodeWin(gla, glo, cityW, 64);
+            if (!cityW[0]) wcscpy(cityW, L"精准定位");
+            wcsncpy(g_gpsName, cityW, 63);
+            g_gpsName[63] = L'\0';
+            gotCoords = TRUE;
+        } else if (g_gpsLat != 0.0 || g_gpsLon != 0.0) {
+            lat = g_gpsLat;
+            lon = g_gpsLon;
+            wcscpy(cityW, g_gpsName[0] ? g_gpsName : L"精准定位");
+            gotCoords = TRUE;
+        } else {
+            effMode = 0; /* Fallback gracefully to Auto IP */
+        }
+    }
+
+    if (effMode == 0) {
         /* 1. api.ip.sb/geoip -> 2. ipwho.is -> 3. get.geojs.io */
         const wchar_t* hosts[3] = { L"api.ip.sb", L"ipwho.is", L"get.geojs.io" };
         const wchar_t* paths[3] = { L"/geoip", L"/", L"/v1/ip/geo.json" };
@@ -327,20 +416,21 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
             const wchar_t* cond = WmoToChinese((int)(wcode + 0.5));
             BOOL hasRange = (daySec && JsonGetNumberAfter(daySec, "temperature_2m_min", &tmin) &&
                              JsonGetNumberAfter(daySec, "temperature_2m_max", &tmax));
-            if (isAuto) {
-                if (hasRange) {
-                    swprintf(resultW, 160, L"自动 · %s · %s %d°C  %d°/%d°",
-                             cityW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
-                } else {
-                    swprintf(resultW, 160, L"自动 · %s · %s %d°C", cityW, cond, (int)llround(temp));
-                }
+            wchar_t prefW[80];
+            if (effMode == 2) {
+                if (wcscmp(cityW, L"精准定位") == 0) wcscpy(prefW, L"精准定位");
+                else swprintf(prefW, 80, L"精准 · %s", cityW);
+            } else if (effMode == 0) {
+                swprintf(prefW, 80, L"自动 · %s", cityW);
             } else {
-                if (hasRange) {
-                    swprintf(resultW, 160, L"%s · %s %d°C  %d°/%d°",
-                             cityW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
-                } else {
-                    swprintf(resultW, 160, L"%s · %s %d°C", cityW, cond, (int)llround(temp));
-                }
+                wcsncpy(prefW, cityW, 79);
+                prefW[79] = L'\0';
+            }
+            if (hasRange) {
+                swprintf(resultW, 160, L"%s · %s %d°C  %d°/%d°",
+                         prefW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
+            } else {
+                swprintf(resultW, 160, L"%s · %s %d°C", prefW, cond, (int)llround(temp));
             }
             wxOk = TRUE;
         }
@@ -368,7 +458,7 @@ static void TriggerWeatherRefreshEx(BOOL showHint) {
     LONG seq = InterlockedIncrement(&g_wxReqSeq);
     if (showHint) {
         EnterCriticalSection(&g_wxLock);
-        wcscpy(g_locStatusText, g_autoIp ? L"正在更新位置…" : L"正在更新天气…");
+        wcscpy(g_locStatusText, g_locMode == 2 ? L"正在获取精准位置…" : (g_locMode == 0 ? L"正在更新位置…" : L"正在更新天气…"));
         LeaveCriticalSection(&g_wxLock);
         if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
     }
@@ -376,7 +466,7 @@ static void TriggerWeatherRefreshEx(BOOL showHint) {
     WeatherJob* job = (WeatherJob*)malloc(sizeof(WeatherJob));
     if (!job) return;
     job->seq = seq;
-    job->isAuto = g_autoIp;
+    job->locMode = g_locMode;
     wcsncpy(job->name, g_manualName, 63);
     job->name[63] = L'\0';
     job->lat = g_manualLat;
@@ -476,6 +566,7 @@ static void TogglePomodoroPause(void) {
 /* =====================================================================
    v2.3.0 Native Win32 Region Picker Dialog (Hybrid Search + 3-Level Combo)
    ===================================================================== */
+#define IDC_CP_GPS      2000
 #define IDC_CP_AUTO     2001
 #define IDC_CP_SEARCH   2002
 #define IDC_CP_SEARCHBT 2003
@@ -708,6 +799,7 @@ static void CpInitCombos(HWND hDlg) {
 
 static void ApplyManualCityWin(const wchar_t* name, double lat, double lon) {
     g_autoIp = FALSE;
+    g_locMode = 1;
     wcsncpy(g_manualName, name, 63);
     g_manualName[63] = L'\0';
     g_manualLat = lat;
@@ -723,8 +815,12 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             g_cpFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
             HWND h;
-            h = CreateWindowW(L"BUTTON", g_autoIp ? L"✓ 自动定位（IP 归属地 · 当前已启用）" : L"自动定位（IP 归属地）",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 14, 428, 34, hwnd, (HMENU)IDC_CP_AUTO, NULL, NULL);
+            h = CreateWindowW(L"BUTTON", g_locMode == 2 ? L"✓ 精准定位（系统区县坐标）" : L"精准定位（系统区县坐标）",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 14, 210, 34, hwnd, (HMENU)IDC_CP_GPS, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", g_locMode == 0 ? L"✓ 自动定位（IP 归属地）" : L"自动定位（IP 归属地）",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 234, 14, 210, 34, hwnd, (HMENU)IDC_CP_AUTO, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"STATIC", L"全球城市 / 区县搜索（支持中英文，双击结果立即生效）：",
@@ -794,7 +890,16 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
             WORD code = HIWORD(wParam);
-            if (id == IDC_CP_AUTO) {
+            if (id == IDC_CP_GPS) {
+                g_gpsPrompted = TRUE;
+                g_locMode = 2;
+                g_autoIp = FALSE;
+                SavePrefs();
+                TriggerWeatherRefresh();
+                DestroyWindow(hwnd);
+                return 0;
+            } else if (id == IDC_CP_AUTO) {
+                g_locMode = 0;
                 g_autoIp = TRUE;
                 SavePrefs();
                 TriggerWeatherRefresh();
@@ -873,7 +978,90 @@ static void OpenCityPickerWindow(HWND parent) {
     g_cpWnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0),
         L"ChenxiCityPickerClass",
-        L"选择天气地区 · 晨夕时钟 v2.3.0",
+        L"选择天气地区 · 晨夕时钟 v2.4.0",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x, y, w, h,
+        parent, NULL, GetModuleHandleW(NULL), NULL
+    );
+}
+
+
+/* =====================================================================
+   v2.4.0 Soft Pre-Permission GPS Prompt Window
+   ===================================================================== */
+#define IDC_GPS_DECLINE 2101
+#define IDC_GPS_CONT    2102
+static HWND g_gpsPromptWnd = NULL;
+static HFONT g_gpsFont = NULL;
+
+static LRESULT CALLBACK GpsPromptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_gpsFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+            HWND h;
+            h = CreateWindowW(L"STATIC",
+                L"开启系统精准定位后，晨夕时钟会直接将经纬度坐标传给天气接口，精准同步你所在区县的实时天气（仅用于请求天气，不上传也不保存轨迹）。\n\n选择「不了，谢谢」将继续使用 IP 自动定位。",
+                WS_CHILD | WS_VISIBLE, 20, 18, 370, 92, hwnd, NULL, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", L"不了，谢谢",
+                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 188, 122, 100, 34, hwnd, (HMENU)IDC_GPS_DECLINE, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
+
+            h = CreateWindowW(L"BUTTON", L"继续",
+                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 298, 122, 92, 34, hwnd, (HMENU)IDC_GPS_CONT, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
+            return 0;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wParam);
+            if (id == IDC_GPS_DECLINE) {
+                g_gpsPrompted = TRUE;
+                SavePrefs();
+                DestroyWindow(hwnd);
+                return 0;
+            } else if (id == IDC_GPS_CONT) {
+                g_gpsPrompted = TRUE;
+                g_locMode = 2;
+                g_autoIp = FALSE;
+                SavePrefs();
+                DestroyWindow(hwnd);
+                TriggerWeatherRefresh();
+                return 0;
+            }
+            break;
+        }
+        case WM_DESTROY:
+            if (g_gpsFont) { DeleteObject(g_gpsFont); g_gpsFont = NULL; }
+            g_gpsPromptWnd = NULL;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void OpenGpsPromptWindow(HWND parent) {
+    if (g_gpsPromptWnd && IsWindow(g_gpsPromptWnd)) return;
+    static BOOL reg = FALSE;
+    if (!reg) {
+        WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+        wc.lpfnWndProc = GpsPromptProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ChenxiGpsPromptClass";
+        RegisterClassExW(&wc);
+        reg = TRUE;
+    }
+    RECT pr;
+    GetWindowRect(parent, &pr);
+    int w = 426, h = 212;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    g_gpsPromptWnd = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0),
+        L"ChenxiGpsPromptClass",
+        L"使用更精准的位置同步天气",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         x, y, w, h,
         parent, NULL, GetModuleHandleW(NULL), NULL
@@ -914,11 +1102,12 @@ static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTheme, L"主题与自动夜间");
 
     /* Weather Region submenu (Auto IP default + 3-level picker & global search dialog) */
-    AppendMenuW(hCity, MF_STRING | (g_autoIp ? MF_CHECKED : 0), IDM_CITY_AUTO, L"自动定位（IP 归属地）");
+    AppendMenuW(hCity, MF_STRING | (g_locMode == 2 ? MF_CHECKED : 0), IDM_CITY_GPS, L"精准定位（系统区县坐标）");
+    AppendMenuW(hCity, MF_STRING | (g_locMode == 0 ? MF_CHECKED : 0), IDM_CITY_AUTO, L"自动定位（IP 归属地）");
     wchar_t pickLbl[128];
-    if (g_autoIp) wcscpy(pickLbl, L"选择地区 / 全球搜索…");
-    else swprintf(pickLbl, 128, L"选择地区 / 全球搜索…（当前：%s）", g_manualName);
-    AppendMenuW(hCity, MF_STRING | (!g_autoIp ? MF_CHECKED : 0), IDM_CITY_PICKER, pickLbl);
+    if (g_locMode == 1) swprintf(pickLbl, 128, L"选择地区 / 全球搜索…（当前：%s）", g_manualName);
+    else wcscpy(pickLbl, L"选择地区 / 全球搜索…");
+    AppendMenuW(hCity, MF_STRING | (g_locMode == 1 ? MF_CHECKED : 0), IDM_CITY_PICKER, pickLbl);
     AppendMenuW(hCity, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hCity, MF_STRING, IDM_REFRESH_WX, L"立即刷新位置与天气");
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hCity, L"天气地区");
@@ -1202,6 +1391,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hwnd = hwnd;
             SetTimer(hwnd, TIMER_CLOCK, 200, NULL);
             SetTimer(hwnd, TIMER_WEATHER, 5 * 60 * 1000, NULL);
+            if (!g_gpsPrompted && g_locMode == 0) SetTimer(hwnd, TIMER_GPS_PROMPT, 700, NULL);
             TriggerWeatherRefresh();
             return 0;
 
@@ -1211,6 +1401,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (wParam == TIMER_WEATHER) {
                 TriggerWeatherRefreshEx(FALSE);
+            } else if (wParam == TIMER_GPS_PROMPT) {
+                KillTimer(hwnd, TIMER_GPS_PROMPT);
+                if (!g_gpsPrompted && g_locMode == 0) OpenGpsPromptWindow(hwnd);
             }
             return 0;
 
@@ -1269,7 +1462,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
-            if (id == IDM_CITY_AUTO) {
+            if (id == IDM_CITY_GPS) {
+                g_gpsPrompted = TRUE;
+                g_locMode = 2;
+                g_autoIp = FALSE;
+                SavePrefs();
+                TriggerWeatherRefresh();
+            } else if (id == IDM_CITY_AUTO) {
+                g_locMode = 0;
                 g_autoIp = TRUE;
                 SavePrefs();
                 TriggerWeatherRefresh();

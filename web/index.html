@@ -555,6 +555,21 @@
       cursor: pointer;
     }
     .city-confirm-btn:hover { opacity: 0.9; }
+  
+    /* v2.4.0 Soft GPS Pre-Permission Modal */
+    .gps-modal { max-width: 390px; }
+    .gps-desc { font-size: 14px; line-height: 1.65; color: var(--muted); margin: 4px 0 18px; }
+    .gps-actions { display: flex; gap: 10px; justify-content: flex-end; }
+    .gps-btn-sec {
+      padding: 10px 16px; border-radius: 11px; border: 1px solid var(--border);
+      background: transparent; color: var(--ink); font: inherit; font-size: 14px; cursor: pointer;
+    }
+    .gps-btn-sec:hover { background: var(--modal-hover); }
+    .gps-btn-pri {
+      padding: 10px 20px; border-radius: 11px; border: 1px solid var(--accent);
+      background: var(--accent); color: #fff; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer;
+    }
+    .gps-btn-pri:hover { opacity: 0.9; }
   </style>
 </head>
 <body>
@@ -660,6 +675,10 @@
         <span>选择天气地区</span>
         <button class="modal-close" id="cityClose" type="button" aria-label="关闭">&times;</button>
       </div>
+      <button class="city-auto-btn" id="btnCityGps" type="button" style="margin-bottom:8px;">
+        <span>精准定位（GPS / 区县坐标）</span>
+        <span id="cityGpsTag" style="font-size:12px;">点击开启</span>
+      </button>
       <button class="city-auto-btn" id="btnCityAutoIp" type="button">
         <span>自动定位（IP 归属地）</span>
         <span id="cityAutoTag" style="font-size:12px;">当前</span>
@@ -680,6 +699,20 @@
           <div class="wheel-col" id="wheelCity"></div>
         </div>
         <button class="city-confirm-btn" id="btnCityConfirm" type="button">确认选择</button>
+      </div>
+    </div>
+  </div>
+
+    <!-- v2.4.0 Soft Pre-Permission GPS Modal -->
+  <div class="scrim" id="gpsPromptScrim">
+    <div class="modal gps-modal" id="gpsPromptModal">
+      <div class="modal-title">
+        <span>使用更精准的位置同步天气</span>
+      </div>
+      <p class="gps-desc">开启精准定位后，晨夕时钟会直接将你的经纬度坐标传给天气接口，精准同步到所在区县的实时天气（仅用于查询天气，不上传也不保存轨迹）。选择「不了，谢谢」将继续使用 IP 自动定位。</p>
+      <div class="gps-actions">
+        <button class="gps-btn-sec" id="btnGpsDecline" type="button">不了，谢谢</button>
+        <button class="gps-btn-pri" id="btnGpsContinue" type="button">继续</button>
       </div>
     </div>
   </div>
@@ -715,6 +748,9 @@
         showQuote: true,
         minimalPowerSave: false,
         autoIp: true,
+        locMode: 'ip',
+        gpsPrompted: false,
+        gpsGeo: null,
         manualCity: null,
         geoDefaultV222: true,
         ipGeo: null,
@@ -726,7 +762,11 @@
         for (var k in defaults) prefs[k] = raw[k] !== undefined ? raw[k] : defaults[k];
         if (!raw.geoDefaultV222) {
           prefs.autoIp = true;
+          prefs.locMode = 'ip';
           prefs.geoDefaultV222 = true;
+        }
+        if (!raw.locMode) {
+          prefs.locMode = prefs.autoIp ? 'ip' : 'manual';
         }
       } catch (e) {
         for (var k2 in defaults) prefs[k2] = defaults[k2];
@@ -791,7 +831,9 @@
         }
         var sumEl = $('tvCitySummary');
         if (sumEl) {
-          if (prefs.autoIp || !prefs.manualCity) {
+          if (prefs.locMode === 'gps') {
+            sumEl.textContent = prefs.gpsGeo && prefs.gpsGeo.name ? ('精准定位（' + prefs.gpsGeo.name + '）') : '精准定位（GPS 坐标）';
+          } else if (prefs.locMode === 'ip' || !prefs.manualCity) {
             sumEl.textContent = prefs.ipGeo && prefs.ipGeo.name ? ('自动定位（' + prefs.ipGeo.name + '）') : '自动定位（IP 归属地）';
           } else {
             sumEl.textContent = prefs.manualCity.fullLabel || prefs.manualCity.name;
@@ -988,13 +1030,67 @@
         });
       }
 
+      function reverseGeocodeDistrict(lat, lon) {
+        var url = 'https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + encodeURIComponent(lat) +
+          '&longitude=' + encodeURIComponent(lon) + '&localityLanguage=zh';
+        return fetchJsonTimeout(url, 3200).then(function (d) {
+          if (!d) return '';
+          var loc = (d.locality || '').trim();
+          var city = (d.city || d.principalSubdivision || '').trim();
+          if (loc && city && loc !== city && loc.length <= 12) return loc;
+          return loc || city || '';
+        }).catch(function () { return ''; });
+      }
+
+      function resolveGpsLocationLive(interactive) {
+        return new Promise(function (resolve, reject) {
+          if (!navigator.geolocation) {
+            reject(new Error('no geolocation'));
+            return;
+          }
+          navigator.geolocation.getCurrentPosition(function (pos) {
+            var lat = Number(pos.coords.latitude.toFixed(4));
+            var lon = Number(pos.coords.longitude.toFixed(4));
+            var cachedName = (prefs.gpsGeo && Math.abs(prefs.gpsGeo.lat - lat) < 0.02 && Math.abs(prefs.gpsGeo.lon - lon) < 0.02 && prefs.gpsGeo.name)
+              ? prefs.gpsGeo.name : '';
+            var labelPromise = cachedName ? Promise.resolve(cachedName) : reverseGeocodeDistrict(lat, lon);
+            labelPromise.then(function (label) {
+              var geo = { name: label || '精准定位', lat: lat, lon: lon, updatedAt: Date.now() };
+              prefs.gpsGeo = geo;
+              save();
+              resolve(geo);
+            });
+          }, function (err) {
+            if (interactive && err && err.code === 1) {
+              prefs.locMode = 'ip';
+              prefs.autoIp = true;
+              save();
+              toast('未授予精准定位权限，已保持 IP 自动定位');
+            }
+            reject(err || new Error('gps failed'));
+          }, { enableHighAccuracy: false, timeout: 9000, maximumAge: 240000 });
+        });
+      }
+
       var weatherReqSeq = 0;
       function fetchWeather(showMsg, silent) {
         var seq = ++weatherReqSeq;
-        var isAuto = (prefs.autoIp || !prefs.manualCity);
+        var mode = prefs.locMode || (prefs.autoIp ? 'ip' : 'manual');
+        if (mode === 'manual' && !prefs.manualCity) mode = 'ip';
         var locPromise;
-        if (isAuto) {
-          // Stale-while-revalidate: keep showing cached weather while silently updating IP location
+        if (mode === 'gps') {
+          if (!silent) setLocStatus('正在获取精准位置…');
+          locPromise = resolveGpsLocationLive(showMsg).catch(function () {
+            if (prefs.gpsGeo && isFinite(prefs.gpsGeo.lat) && isFinite(prefs.gpsGeo.lon)) {
+              return prefs.gpsGeo;
+            }
+            mode = 'ip';
+            return resolveIpLocationLive().catch(function () {
+              if (prefs.ipGeo && isFinite(prefs.ipGeo.lat) && isFinite(prefs.ipGeo.lon)) return prefs.ipGeo;
+              return { name: CITY_DB[0][2], lat: CITY_DB[0][3], lon: CITY_DB[0][4] };
+            });
+          });
+        } else if (mode === 'ip') {
           if (!silent) setLocStatus('正在更新位置…');
           locPromise = resolveIpLocationLive().catch(function () {
             if (prefs.ipGeo && isFinite(prefs.ipGeo.lat) && isFinite(prefs.ipGeo.lon)) {
@@ -1017,13 +1113,15 @@
             var cond = wmoText(d.current.weather_code);
             var lo = Math.round(d.daily.temperature_2m_min[0]);
             var hi = Math.round(d.daily.temperature_2m_max[0]);
-            var prefix = isAuto ? ('自动 · ' + loc.name) : loc.name;
+            var prefix = mode === 'gps'
+              ? (loc.name && loc.name !== '精准定位' ? ('精准 · ' + loc.name) : '精准定位')
+              : (mode === 'ip' ? ('自动 · ' + loc.name) : loc.name);
             weatherText = prefix + ' · ' + cond + ' ' + t + '°C  ' + lo + '°/' + hi + '°';
             prefs.cachedWeather = weatherText;
             save();
-            updateInfoPill();
+            applyUI();
             setLocStatus('');
-            if (showMsg) toast('已更新：' + loc.name);
+            if (showMsg) toast('已更新：' + prefix);
           });
         }).catch(function () {
           if (seq !== weatherReqSeq) return;
@@ -1229,6 +1327,7 @@
 
       function selectManualCity(name, lat, lon, fullLabel) {
         prefs.autoIp = false;
+        prefs.locMode = 'manual';
         prefs.manualCity = { name: name, lat: Number(lat), lon: Number(lon), fullLabel: fullLabel || name };
         save();
         weatherText = name + ' · 更新中…';
@@ -1243,7 +1342,10 @@
         $('citySearchClear').classList.remove('show');
         $('citySearchResults').classList.remove('show');
         $('wheelSection').classList.remove('is-hidden');
-        var isAuto = (prefs.autoIp || !prefs.manualCity);
+        var isGps = (prefs.locMode === 'gps');
+        var isAuto = (prefs.locMode === 'ip' || (!isGps && !prefs.manualCity));
+        $('btnCityGps').classList.toggle('selected', isGps);
+        $('cityGpsTag').textContent = isGps ? '当前已启用' : '点击开启';
         $('btnCityAutoIp').classList.toggle('selected', isAuto);
         $('cityAutoTag').textContent = isAuto ? '当前已启用' : '点击切换';
         $('cityScrim').classList.add('open');
@@ -1352,12 +1454,37 @@
       $('btnOpenCityPicker').onclick = function () { openCityPicker(); };
       $('cityClose').onclick = closeCityPicker;
       $('cityScrim').onclick = function (e) { if (e.target === $('cityScrim')) closeCityPicker(); };
+      $('btnCityGps').onclick = function () {
+        prefs.locMode = 'gps';
+        prefs.autoIp = false;
+        prefs.gpsPrompted = true;
+        save();
+        applyUI();
+        closeCityPicker();
+        closeMenu();
+        fetchWeather(true);
+      };
       $('btnCityAutoIp').onclick = function () {
+        prefs.locMode = 'ip';
         prefs.autoIp = true;
         save();
         applyUI();
         closeCityPicker();
         closeMenu();
+        fetchWeather(true);
+      };
+      $('btnGpsDecline').onclick = function () {
+        prefs.gpsPrompted = true;
+        save();
+        $('gpsPromptScrim').classList.remove('open');
+      };
+      $('btnGpsContinue').onclick = function () {
+        prefs.gpsPrompted = true;
+        prefs.locMode = 'gps';
+        prefs.autoIp = false;
+        save();
+        $('gpsPromptScrim').classList.remove('open');
+        applyUI();
         fetchWeather(true);
       };
       $('btnCityConfirm').onclick = function () {
@@ -1452,16 +1579,19 @@
       setInterval(tick, 250);
       fetchWeather(false);
       fetchQuote(false);
+      if (navigator.geolocation && !prefs.gpsPrompted && prefs.locMode === 'ip') {
+        setTimeout(function () { $('gpsPromptScrim').classList.add('open'); }, 650);
+      }
       setInterval(function () { fetchWeather(false, true); }, 5 * 60 * 1000);
       var lastVisRefresh = Date.now();
       document.addEventListener('visibilitychange', function () {
-        if (!document.hidden && prefs.autoIp && (Date.now() - lastVisRefresh > 8000)) {
+        if (!document.hidden && (prefs.locMode === 'ip' || prefs.locMode === 'gps') && (Date.now() - lastVisRefresh > 8000)) {
           lastVisRefresh = Date.now();
           fetchWeather(false);
         }
       });
       window.addEventListener('online', function () {
-        if (prefs.autoIp) fetchWeather(false);
+        if (prefs.locMode === 'ip' || prefs.locMode === 'gps') fetchWeather(false);
       });
     })();
   </script>

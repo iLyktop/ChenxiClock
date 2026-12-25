@@ -1,7 +1,13 @@
 package com.chenxi.clock;
 
 import android.app.Activity;
+import android.Manifest;
 import android.app.AlertDialog;
+import android.content.pm.PackageManager;
+import android.location.Address;
+import android.location.Geocoder;
+import android.location.Location;
+import android.location.LocationManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -38,6 +44,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.NumberPicker;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -149,6 +156,12 @@ public class MainActivity extends Activity {
 
     private final List<CityRecord> cityDb = new ArrayList<>();
     private final ExecutorService searchExecutor = Executors.newSingleThreadExecutor();
+    private static final int REQ_LOC_PERM = 2040;
+    private int locMode = 0; // 0 = Auto IP, 1 = Manual, 2 = Precise GPS
+    private boolean gpsPrompted = false;
+    private String gpsCityName = "";
+    private String gpsLat = "";
+    private String gpsLon = "";
     private boolean autoIp = true;
     private String manualCityName = "北京市";
     private String manualCityLabel = "北京 · 北京市";
@@ -275,6 +288,7 @@ public class MainActivity extends Activity {
         handler.post(clockTicker);
         handler.postDelayed(weatherRefreshTask, 400);
         fetchQuoteAsync(false);
+        maybeShowGpsSoftPrompt();
     }
 
     private void loadPrefs() {
@@ -291,10 +305,16 @@ public class MainActivity extends Activity {
         oledBrightnessLevel = prefs.getInt("oledBrightnessLevel", 0);
         if (!prefs.getBoolean("geoDefaultV222", false)) {
             autoIp = true;
-            prefs.edit().putBoolean("autoIp", true).putBoolean("geoDefaultV222", true).apply();
+            locMode = 0;
+            prefs.edit().putBoolean("autoIp", true).putInt("locMode", 0).putBoolean("geoDefaultV222", true).apply();
         } else {
             autoIp = prefs.getBoolean("autoIp", true);
+            locMode = prefs.getInt("locMode", autoIp ? 0 : 1);
         }
+        gpsPrompted = prefs.getBoolean("gpsPrompted", false);
+        gpsCityName = prefs.getString("gpsCityName", "");
+        gpsLat = prefs.getString("gpsLat", "");
+        gpsLon = prefs.getString("gpsLon", "");
         manualCityName = prefs.getString("manualCityName", "北京市");
         manualCityLabel = prefs.getString("manualCityLabel", manualCityName);
         manualLat = prefs.getString("manualLat", "39.9042");
@@ -316,7 +336,12 @@ public class MainActivity extends Activity {
             .putBoolean("showBattery", showBattery)
             .putBoolean("minimalPowerSave", minimalPowerSave)
             .putInt("oledBrightnessLevel", oledBrightnessLevel)
-            .putBoolean("autoIp", autoIp)
+            .putBoolean("autoIp", locMode == 0)
+            .putInt("locMode", locMode)
+            .putBoolean("gpsPrompted", gpsPrompted)
+            .putString("gpsCityName", gpsCityName)
+            .putString("gpsLat", gpsLat)
+            .putString("gpsLon", gpsLon)
             .putString("manualCityName", manualCityName)
             .putString("manualCityLabel", manualCityLabel)
             .putString("manualLat", manualLat)
@@ -1006,7 +1031,7 @@ public class MainActivity extends Activity {
 
     private void openAboutDialog() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("关于 晨夕时钟 v2.3.0")
+            .setTitle("关于 晨夕时钟 v2.4.1")
             .setMessage("由iLyk.top 开发制作\n个人网站：https://www.iLyk.top\n\n纯原生 Android 桌面时钟，支持纯黑 OLED 省电模式、自适应自动夜间、番茄钟、IP 自动定位与手动天气、离线农历。\n\nIP 定位数据来源：IP.SB (https://ip.sb)")
             .setPositiveButton("访问 www.iLyk.top", (d, w) -> openWebsite())
             .setNegativeButton("关闭", (d, w) -> {
@@ -1072,8 +1097,79 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void maybeShowGpsSoftPrompt() {
+        if (gpsPrompted || locMode != 0) return;
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || gpsPrompted || locMode != 0) return;
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("使用更精准的位置同步天气")
+                .setMessage("开启系统精准定位后，晨夕时钟会直接将经纬度坐标传给天气接口，精准同步你所在区县的实时天气（仅用于请求天气，不会上传或保存轨迹）。选择「不了，谢谢」将继续使用 IP 自动定位。")
+                .setNegativeButton("不了，谢谢", (d, w) -> {
+                    gpsPrompted = true;
+                    savePrefs();
+                })
+                .setPositiveButton("继续", (d, w) -> {
+                    gpsPrompted = true;
+                    savePrefs();
+                    requestGpsPermissionAndEnable();
+                })
+                .setCancelable(true)
+                .show();
+        }, 650);
+    }
+
+    private void requestGpsPermissionAndEnable() {
+        if (hasLocationPermission()) {
+            locMode = 2;
+            autoIp = false;
+            savePrefs();
+            updateInfoPill();
+            fetchWeatherAsync(true);
+            if (powerSaveMode) scheduleToolbarHide();
+        } else {
+            requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            }, REQ_LOC_PERM);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_LOC_PERM) {
+            boolean granted = false;
+            if (grantResults != null) {
+                for (int r : grantResults) {
+                    if (r == PackageManager.PERMISSION_GRANTED) { granted = true; break; }
+                }
+            }
+            if (granted) {
+                locMode = 2;
+                autoIp = false;
+                savePrefs();
+                Toast.makeText(this, "已开启精准定位同步天气", Toast.LENGTH_SHORT).show();
+                fetchWeatherAsync(true);
+            } else {
+                locMode = 0;
+                autoIp = true;
+                savePrefs();
+                Toast.makeText(this, "未授予精准定位权限，将继续使用 IP 自动定位", Toast.LENGTH_SHORT).show();
+            }
+            if (powerSaveMode) scheduleToolbarHide();
+        }
+    }
+
     private String getCurrentCityLabel() {
-        if (autoIp) {
+        if (locMode == 2) {
+            return gpsCityName.length() > 0 ? ("精准 · " + gpsCityName) : "精准定位";
+        }
+        if (locMode == 0) {
             String cached = prefs.getString("ipCityName", "");
             return cached.length() > 0 ? ("自动 · " + cached) : "自动定位";
         }
@@ -1081,6 +1177,7 @@ public class MainActivity extends Activity {
     }
 
     private void applyManualCitySelection(CityRecord rec) {
+        locMode = 1;
         autoIp = false;
         manualCityName = rec.name;
         manualCityLabel = rec.fullLabel();
@@ -1111,18 +1208,40 @@ public class MainActivity extends Activity {
         }
 
         final float d = getResources().getDisplayMetrics().density;
+        ScrollView scrollWrap = new ScrollView(this);
+        scrollWrap.setFillViewport(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding((int) (16 * d), (int) (10 * d), (int) (16 * d), (int) (6 * d));
+        root.setPadding((int) (14 * d), (int) (8 * d), (int) (14 * d), (int) (4 * d));
+        scrollWrap.addView(root, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 1. Top Auto-IP button
+        // 0 & 1. Compact side-by-side Precise GPS & Auto-IP buttons (saves vertical height)
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams modeRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeRowLp.bottomMargin = (int) (6 * d);
+
+        Button btnGps = new Button(this);
+        btnGps.setAllCaps(false);
+        btnGps.setSingleLine(true);
+        btnGps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btnGps.setPadding((int) (6 * d), (int) (4 * d), (int) (6 * d), (int) (4 * d));
+        btnGps.setText(locMode == 2 ? "✓ 精准定位" : "精准定位(GPS)");
+        LinearLayout.LayoutParams gpsLp = new LinearLayout.LayoutParams(0, (int) (40 * d), 1f);
+        gpsLp.rightMargin = (int) (6 * d);
+        modeRow.addView(btnGps, gpsLp);
+
         Button btnAuto = new Button(this);
         btnAuto.setAllCaps(false);
-        btnAuto.setText(autoIp ? "✓ 自动定位（IP 归属地 · 当前已启用）" : "自动定位（IP 归属地）");
-        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        autoLp.bottomMargin = (int) (10 * d);
-        root.addView(btnAuto, autoLp);
+        btnAuto.setSingleLine(true);
+        btnAuto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btnAuto.setPadding((int) (6 * d), (int) (4 * d), (int) (6 * d), (int) (4 * d));
+        btnAuto.setText(locMode == 0 ? "✓ IP 自动定位" : "IP 自动定位");
+        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(0, (int) (40 * d), 1f);
+        modeRow.addView(btnAuto, autoLp);
+        root.addView(modeRow, modeRowLp);
 
         // 2. Live search EditText
         final EditText etSearch = new EditText(this);
@@ -1142,7 +1261,7 @@ public class MainActivity extends Activity {
         lvResults.setAdapter(searchAdapter);
         lvResults.setVisibility(View.GONE);
         LinearLayout.LayoutParams lvLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, (int) (210 * d));
+            ViewGroup.LayoutParams.MATCH_PARENT, (int) (180 * d));
         root.addView(lvResults, lvLp);
 
         // 4. 3-column NumberPicker wheel container
@@ -1171,9 +1290,17 @@ public class MainActivity extends Activity {
         for (NumberPicker np : nps) {
             np.setDescendantFocusability(NumberPicker.FOCUS_BLOCK_DESCENDANTS);
             np.setWrapSelectorWheel(false);
-            pickerRow.addView(np, new LinearLayout.LayoutParams(0, (int) (175 * d), 1f));
+            pickerRow.addView(np, new LinearLayout.LayoutParams(0, (int) (152 * d), 1f));
         }
         wheelContainer.addView(pickerRow);
+
+        final TextView tvWheelPreview = new TextView(this);
+        tvWheelPreview.setGravity(Gravity.CENTER);
+        tvWheelPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tvWheelPreview.setPadding(0, (int) (4 * d), 0, (int) (4 * d));
+        tvWheelPreview.setAlpha(0.88f);
+        wheelContainer.addView(tvWheelPreview, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(wheelContainer);
 
         // Helper to safely set NumberPicker displayed values
@@ -1191,6 +1318,9 @@ public class MainActivity extends Activity {
                 npCity.setMaxValue(Math.max(0, cNames.length - 1));
                 npCity.setDisplayedValues(cNames);
                 npCity.setValue(0);
+                if (cNames.length > 0) {
+                    tvWheelPreview.setText("已选：" + co + " · " + ad + " · " + cNames[0]);
+                }
             }
         };
 
@@ -1232,13 +1362,30 @@ public class MainActivity extends Activity {
         npAdmin.setValue(initAd);
         syncCityWheel.run();
         if (initCi <= npCity.getMaxValue()) npCity.setValue(initCi);
+        {
+            String co = countries.get(npCountry.getValue());
+            String ad = adminMap.get(co).get(npAdmin.getValue());
+            List<CityRecord> list = cityMap.get(co + "|" + ad);
+            if (list != null && !list.isEmpty()) {
+                int idx = Math.min(npCity.getValue(), list.size() - 1);
+                tvWheelPreview.setText("已选：" + co + " · " + ad + " · " + list.get(idx).name);
+            }
+        }
 
         npCountry.setOnValueChangedListener((picker, oldVal, newVal) -> syncAdminWheel.run());
         npAdmin.setOnValueChangedListener((picker, oldVal, newVal) -> syncCityWheel.run());
+        npCity.setOnValueChangedListener((picker, oldVal, newVal) -> {
+            String co = countries.get(npCountry.getValue());
+            String ad = adminMap.get(co).get(npAdmin.getValue());
+            List<CityRecord> list = cityMap.get(co + "|" + ad);
+            if (list != null && newVal >= 0 && newVal < list.size()) {
+                tvWheelPreview.setText("已选：" + co + " · " + ad + " · " + list.get(newVal).name);
+            }
+        });
 
         final AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("选择天气地区")
-            .setView(root)
+            .setView(scrollWrap)
             .setPositiveButton("确认选择", (d1, w1) -> {
                 String co = countries.get(npCountry.getValue());
                 String ad = adminMap.get(co).get(npAdmin.getValue());
@@ -1253,7 +1400,14 @@ public class MainActivity extends Activity {
             })
             .create();
 
+        btnGps.setOnClickListener(v -> {
+            gpsPrompted = true;
+            dialog.dismiss();
+            requestGpsPermissionAndEnable();
+        });
+
         btnAuto.setOnClickListener(v -> {
+            locMode = 0;
             autoIp = true;
             savePrefs();
             dialog.dismiss();
@@ -1560,13 +1714,83 @@ public class MainActivity extends Activity {
         fetchWeatherAsync(true);
     }
 
+    private String resolveDistrictLabel(double lat, double lon) {
+        try {
+            if (Geocoder.isPresent()) {
+                Geocoder gc = new Geocoder(this, Locale.SIMPLIFIED_CHINESE);
+                List<Address> list = gc.getFromLocation(lat, lon, 1);
+                if (list != null && !list.isEmpty()) {
+                    Address a = list.get(0);
+                    String sub = a.getSubLocality();
+                    String loc = a.getLocality();
+                    if (sub != null && sub.length() > 0) return sub;
+                    if (loc != null && loc.length() > 0) return loc;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            String url = String.format(Locale.US,
+                "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.4f&longitude=%.4f&localityLanguage=zh",
+                lat, lon);
+            JSONObject d = new JSONObject(httpGet(url));
+            String loc = d.optString("locality", "").trim();
+            String city = d.optString("city", "").trim();
+            if (loc.length() > 0 && loc.length() <= 12) return loc;
+            if (city.length() > 0) return city;
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private String[] resolveGpsLocationLive() {
+        if (!hasLocationPermission()) return null;
+        try {
+            LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            if (lm != null) {
+                Location best = null;
+                String[] providers = {
+                    LocationManager.GPS_PROVIDER,
+                    LocationManager.NETWORK_PROVIDER,
+                    LocationManager.PASSIVE_PROVIDER
+                };
+                for (String p : providers) {
+                    try {
+                        Location l = lm.getLastKnownLocation(p);
+                        if (l != null && (best == null || l.getTime() > best.getTime())) {
+                            best = l;
+                        }
+                    } catch (SecurityException ignored) {
+                    }
+                }
+                if (best != null) {
+                    double dlat = best.getLatitude();
+                    double dlon = best.getLongitude();
+                    String latS = String.format(Locale.US, "%.4f", dlat);
+                    String lonS = String.format(Locale.US, "%.4f", dlon);
+                    String label = resolveDistrictLabel(dlat, dlon);
+                    gpsCityName = label;
+                    gpsLat = latS;
+                    gpsLon = lonS;
+                    prefs.edit().putString("gpsCityName", label).putString("gpsLat", latS).putString("gpsLon", lonS).apply();
+                    return new String[]{label.length() > 0 ? label : "精准定位", latS, lonS};
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (gpsLat.length() > 0 && gpsLon.length() > 0) {
+            return new String[]{gpsCityName.length() > 0 ? gpsCityName : "精准定位", gpsLat, gpsLon};
+        }
+        return null;
+    }
+
     private void fetchWeatherAsync(final boolean showSubtleHint) {
-        final boolean isAuto = autoIp;
+        final int targetMode = locMode;
         final String targetName = manualCityName;
         final String targetLat = manualLat;
         final String targetLon = manualLon;
         if (showSubtleHint) {
-            setLocStatusText(isAuto ? "正在更新位置…" : "正在更新天气…");
+            setLocStatusText(targetMode == 2 ? "正在获取精准位置…" : (targetMode == 0 ? "正在更新位置…" : "正在更新天气…"));
         }
         executor.execute(new Runnable() {
             @Override
@@ -1574,7 +1798,27 @@ public class MainActivity extends Activity {
                 String cityName;
                 String lat;
                 String lon;
-                if (isAuto) {
+                int effectiveMode = targetMode;
+                if (targetMode == 2) {
+                    String[] loc = resolveGpsLocationLive();
+                    if (loc != null) {
+                        cityName = loc[0];
+                        lat = loc[1];
+                        lon = loc[2];
+                    } else {
+                        effectiveMode = 0;
+                        String[] ipLoc = resolveIpLocationLive();
+                        if (ipLoc != null) {
+                            cityName = ipLoc[0];
+                            lat = ipLoc[1];
+                            lon = ipLoc[2];
+                        } else {
+                            cityName = "北京市";
+                            lat = "39.9042";
+                            lon = "116.4074";
+                        }
+                    }
+                } else if (targetMode == 0) {
                     String[] loc = resolveIpLocationLive();
                     if (loc != null) {
                         cityName = loc[0];
@@ -1614,7 +1858,7 @@ public class MainActivity extends Activity {
                         }
                     }
 
-                    String prefix = isAuto ? ("自动 · " + cityName) : cityName;
+                    String prefix = (effectiveMode == 2) ? (cityName.equals("精准定位") ? "精准定位" : ("精准 · " + cityName)) : ((effectiveMode == 0) ? ("自动 · " + cityName) : cityName);
                     final String result = prefix + " · " + cond + " " + temp + "°C" + range;
                     prefs.edit().putString("cachedWeather", result).apply();
                     handler.post(new Runnable() {
@@ -1735,7 +1979,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(clockTicker);
         handler.post(clockTicker);
         long now = System.currentTimeMillis();
-        if (autoIp && (now - lastResumeRefreshMs > 8000L)) {
+        if ((locMode == 0 || locMode == 2) && (now - lastResumeRefreshMs > 8000L)) {
             lastResumeRefreshMs = now;
             fetchWeatherAsync(true);
         }

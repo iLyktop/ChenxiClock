@@ -6,13 +6,13 @@
 
 ---
 
-## 直接体验与下载（v2.3.0）
+## 直接体验与下载（v2.4.1）
 
 | 平台 | 体验 / 下载链接 | 说明 |
 | --- | --- | --- |
 | **网页版 (Web)** | [在线体验晨夕时钟](https://www.ilyk.top/tools/time/) | 无需安装，浏览器直接打开即用（源码见 [`web/index.html`](web/index.html)） |
-| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.3.0/ChenxiClock_Native.apk) | 纯原生 Java（约 85 KB），支持 Android 7.0+（含安卓 9） |
-| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.3.0/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 471 KB），支持 Win 7/8/10/11 |
+| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.1/ChenxiClock_Native.apk) | 纯原生 Java（约 89 KB），支持 Android 7.0+（含安卓 9） |
+| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.1/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 509 KB），支持 Win 7/8/10/11 |
 
 👉 查看全部版本：[GitHub Releases](https://github.com/iLyktop/ChenxiClock/releases)
 
@@ -62,6 +62,13 @@ windows/   纯原生 Win32 C 源码与图标资源（使用 x86_64-w64-mingw32-g
 
 
 ## 更新日志
+
+### v2.4.0（三端同步：精准区县定位 + 友好权限引导弹窗）
+- **友好前置弹窗**：首次打开弹出柔和说明弹窗「使用更精准的位置同步天气」，提供 **「不了，谢谢」** 与 **「继续」** 两个按钮；只有点击「继续」才向系统申请位置权限，拒绝后平滑回退至 IP 自动定位，不打扰用户。
+- **经纬度直传天气接口**：开启精准定位后，直接将系统获取的经纬度坐标传给 Open-Meteo 天气 API 获取所在区县级实时天气，无需付费地理编码；同时附带轻量免费区县名称反查（离线或失败时自动回退显示「精准定位」，不影响天气同步）。
+- **三端统一三种定位模式**：地区选择器顶部支持随时一键切换 **精准定位（GPS/系统坐标）**、**自动定位（IP 归属地）** 或 **手动三级滚轮/全球搜索**。
+- 后台静默刷新保持 **每 5 分钟**一次（省电且远低于接口额度）。
+
 
 ### v2.3.0（三端同步：三级联动滚轮 + 全球混合城市搜索）
 - **三端统一离线中文城市库**：内置覆盖全国 34 个省级行政区及 15 个热门海外国家/地区共 247 个常用城市与区县，零延迟离线可选。
