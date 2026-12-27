@@ -77,7 +77,7 @@ static wchar_t g_manualName[64] = L"北京市";
 static double g_manualLat = 39.9042;
 static double g_manualLon = 116.4074;
 
-static WINDOWPLACEMENT g_prevPlacement = { sizeof(WINDOWPLACEMENT) };
+static WINDOWPLACEMENT g_prevPlacement = { .length = sizeof(WINDOWPLACEMENT) };
 static DWORD g_prevStyle = 0;
 
 /* Pomodoro state */
@@ -105,13 +105,37 @@ static RECT g_weatherRect = {0, 0, 0, 0};
 /* =====================================================================
    Registry Persistence (Clean, zero stray files)
    ===================================================================== */
+static BOOL RegReadWStr(HKEY hKey, const wchar_t* valName, wchar_t* outBuf, size_t cap) {
+    if (!outBuf || cap == 0) return FALSE;
+    DWORD type = 0;
+    DWORD sz = (DWORD)((cap - 1) * sizeof(wchar_t));
+    if (RegQueryValueExW(hKey, valName, NULL, &type, (LPBYTE)outBuf, &sz) == ERROR_SUCCESS && type == REG_SZ) {
+        size_t chars = sz / sizeof(wchar_t);
+        if (chars >= cap) chars = cap - 1;
+        outBuf[chars] = L'\0';
+        outBuf[cap - 1] = L'\0';
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL IsCorruptedWeatherCache(const wchar_t* s) {
+    for (const wchar_t* p = s; *p; p++) {
+        wchar_t c = *p;
+        if (c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0x00A8) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void LoadPrefs(void) {
     HKEY hKey;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
         DWORD val, sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"themeIdx", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_themeIdx = (int)val;
+        if (RegQueryValueExW(hKey, L"themeIdx", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS && val <= 3) g_themeIdx = (int)val;
         sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"autoNight", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_autoNight = (int)val;
+        if (RegQueryValueExW(hKey, L"autoNight", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS && val <= 2) g_autoNight = (int)val;
         sz = sizeof(DWORD);
         if (RegQueryValueExW(hKey, L"use24h", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) g_use24h = (BOOL)val;
         sz = sizeof(DWORD);
@@ -131,26 +155,46 @@ static void LoadPrefs(void) {
         if (RegQueryValueExW(hKey, L"gpsPrompted", NULL, NULL, (LPBYTE)&val, &sz) == ERROR_SUCCESS) {
             g_gpsPrompted = (val != 0);
         }
-        sz = sizeof(g_gpsName);
-        RegQueryValueExW(hKey, L"gpsName", NULL, NULL, (LPBYTE)g_gpsName, &sz);
-        sz = sizeof(g_manualName);
-        RegQueryValueExW(hKey, L"manualName", NULL, NULL, (LPBYTE)g_manualName, &sz);
+        wchar_t gpsNameBuf[64] = L"";
+        if (RegReadWStr(hKey, L"gpsName", gpsNameBuf, 64)) {
+            wcsncpy(g_gpsName, gpsNameBuf, 63);
+            g_gpsName[63] = L'\0';
+        }
         wchar_t numBuf[48];
-        sz = sizeof(numBuf);
-        if (RegQueryValueExW(hKey, L"manualLat", NULL, NULL, (LPBYTE)numBuf, &sz) == ERROR_SUCCESS) {
+        if (RegReadWStr(hKey, L"gpsLat", numBuf, 48)) {
+            g_gpsLat = wcstod(numBuf, NULL);
+        }
+        if (RegReadWStr(hKey, L"gpsLon", numBuf, 48)) {
+            g_gpsLon = wcstod(numBuf, NULL);
+        }
+        RegReadWStr(hKey, L"manualName", g_manualName, 64);
+        if (RegReadWStr(hKey, L"manualLat", numBuf, 48)) {
             g_manualLat = wcstod(numBuf, NULL);
         }
-        sz = sizeof(numBuf);
-        if (RegQueryValueExW(hKey, L"manualLon", NULL, NULL, (LPBYTE)numBuf, &sz) == ERROR_SUCCESS) {
+        if (RegReadWStr(hKey, L"manualLon", numBuf, 48)) {
             g_manualLon = wcstod(numBuf, NULL);
         }
-        sz = sizeof(g_weatherText);
-        RegQueryValueExW(hKey, L"cachedWeather", NULL, NULL, (LPBYTE)g_weatherText, &sz);
+        if (RegReadWStr(hKey, L"cachedWeather", g_weatherText, 160)) {
+            if (IsCorruptedWeatherCache(g_weatherText)) {
+                g_weatherText[0] = L'\0';
+            }
+        }
         RegCloseKey(hKey);
     }
 }
 
 static void SavePrefs(void) {
+    wchar_t gpsNameSnap[64] = L"";
+    double gpsLatSnap = 0.0, gpsLonSnap = 0.0;
+    wchar_t weatherSnap[160] = L"";
+
+    EnterCriticalSection(&g_wxLock);
+    wcsncpy(gpsNameSnap, g_gpsName, 63); gpsNameSnap[63] = L'\0';
+    gpsLatSnap = g_gpsLat;
+    gpsLonSnap = g_gpsLon;
+    wcsncpy(weatherSnap, g_weatherText, 159); weatherSnap[159] = L'\0';
+    LeaveCriticalSection(&g_wxLock);
+
     HKEY hKey;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_SUBKEY, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
         DWORD val;
@@ -162,19 +206,26 @@ static void SavePrefs(void) {
         val = (DWORD)(g_locMode == 0 ? 1 : 0); RegSetValueExW(hKey, L"autoIp", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
         val = (DWORD)g_locMode; RegSetValueExW(hKey, L"locMode", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
         val = (DWORD)(g_gpsPrompted ? 1 : 0); RegSetValueExW(hKey, L"gpsPrompted", 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
-        if (g_gpsName[0]) RegSetValueExW(hKey, L"gpsName", 0, REG_SZ, (const BYTE*)g_gpsName, (DWORD)((wcslen(g_gpsName) + 1) * sizeof(wchar_t)));
+        if (gpsNameSnap[0]) {
+            RegSetValueExW(hKey, L"gpsName", 0, REG_SZ, (const BYTE*)gpsNameSnap, (DWORD)((wcslen(gpsNameSnap) + 1) * sizeof(wchar_t)));
+        }
+        if (gpsLatSnap != 0.0 || gpsLonSnap != 0.0) {
+            wchar_t gLatS[48], gLonS[48];
+            swprintf(gLatS, 48, L"%.5f", gpsLatSnap);
+            swprintf(gLonS, 48, L"%.5f", gpsLonSnap);
+            RegSetValueExW(hKey, L"gpsLat", 0, REG_SZ, (const BYTE*)gLatS, (DWORD)((wcslen(gLatS) + 1) * sizeof(wchar_t)));
+            RegSetValueExW(hKey, L"gpsLon", 0, REG_SZ, (const BYTE*)gLonS, (DWORD)((wcslen(gLonS) + 1) * sizeof(wchar_t)));
+        }
         RegSetValueExW(hKey, L"manualName", 0, REG_SZ, (const BYTE*)g_manualName, (DWORD)((wcslen(g_manualName) + 1) * sizeof(wchar_t)));
         wchar_t latS[48], lonS[48];
         swprintf(latS, 48, L"%.5f", g_manualLat);
         swprintf(lonS, 48, L"%.5f", g_manualLon);
         RegSetValueExW(hKey, L"manualLat", 0, REG_SZ, (const BYTE*)latS, (DWORD)((wcslen(latS) + 1) * sizeof(wchar_t)));
         RegSetValueExW(hKey, L"manualLon", 0, REG_SZ, (const BYTE*)lonS, (DWORD)((wcslen(lonS) + 1) * sizeof(wchar_t)));
-        EnterCriticalSection(&g_wxLock);
-        if (g_weatherText[0]) {
-            RegSetValueExW(hKey, L"cachedWeather", 0, REG_SZ, (const BYTE*)g_weatherText,
-                           (DWORD)((wcslen(g_weatherText) + 1) * sizeof(wchar_t)));
+        if (weatherSnap[0]) {
+            RegSetValueExW(hKey, L"cachedWeather", 0, REG_SZ, (const BYTE*)weatherSnap,
+                           (DWORD)((wcslen(weatherSnap) + 1) * sizeof(wchar_t)));
         }
-        LeaveCriticalSection(&g_wxLock);
         RegCloseKey(hKey);
     }
 }
@@ -185,10 +236,10 @@ static void SavePrefs(void) {
 static BOOL WinHttpGetUtf8(const wchar_t* host, const wchar_t* path, char* outBuf, size_t outCap) {
     BOOL ok = FALSE;
     outBuf[0] = '\0';
-    HINTERNET hSession = WinHttpOpen(L"ChenxiClockWin/2.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"ChenxiClockWin/2.4.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
-        hSession = WinHttpOpen(L"ChenxiClockWin/2.4", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSession = WinHttpOpen(L"ChenxiClockWin/2.4.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (!hSession) return FALSE;
@@ -226,13 +277,28 @@ static BOOL WinHttpGetUtf8(const wchar_t* host, const wchar_t* path, char* outBu
     return ok;
 }
 
-static BOOL JsonGetNumberAfter(const char* src, const char* key, double* outVal) {
+static const char* JsonFindKey(const char* src, const char* key) {
     char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(src, pat);
+    int patLen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (patLen <= 0 || (size_t)patLen >= sizeof(pat)) return NULL;
+    const char* p = src;
+    while ((p = strstr(p, pat)) != NULL) {
+        const char* after = p + patLen;
+        while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+        if (*after == ':') {
+            after++;
+            while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n') after++;
+            return after;
+        }
+        p += 1;
+    }
+    return NULL;
+}
+
+static BOOL JsonGetNumberAfter(const char* src, const char* key, double* outVal) {
+    const char* p = JsonFindKey(src, key);
     if (!p) return FALSE;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '"' || *p == '[') p++;
+    while (*p == '"' || *p == '[' || *p == ' ' || *p == '\t') p++;
     char* end = NULL;
     double v = strtod(p, &end);
     if (end == p) return FALSE;
@@ -240,19 +306,93 @@ static BOOL JsonGetNumberAfter(const char* src, const char* key, double* outVal)
     return TRUE;
 }
 
+static int HexDigitVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static BOOL ParseHex4(const char* p, unsigned int* outVal) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        int d = HexDigitVal(p[i]);
+        if (d < 0) return FALSE;
+        v = (v << 4) | (unsigned int)d;
+    }
+    *outVal = v;
+    return TRUE;
+}
+
+static size_t EncodeUtf8Codepoint(unsigned int cp, char* out, size_t rem) {
+    if (cp <= 0x7F) {
+        if (rem < 1) return 0;
+        out[0] = (char)cp;
+        return 1;
+    } else if (cp <= 0x7FF) {
+        if (rem < 2) return 0;
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp <= 0xFFFF) {
+        if (rem < 3) return 0;
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    } else if (cp <= 0x10FFFF) {
+        if (rem < 4) return 0;
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
 static BOOL JsonGetString(const char* src, const char* key, char* outBuf, size_t cap) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(src, pat);
-    if (!p) return FALSE;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
-    if (*p != '"') return FALSE;
+    if (!outBuf || cap == 0) return FALSE;
+    outBuf[0] = '\0';
+    const char* p = JsonFindKey(src, key);
+    if (!p || *p != '"') return FALSE;
     p++;
     size_t n = 0;
     while (*p && *p != '"' && n + 1 < cap) {
-        if (*p == '\\' && p[1]) p++;
-        outBuf[n++] = *p++;
+        if (*p == '\\' && p[1]) {
+            p++;
+            char esc = *p++;
+            if (esc == 'u') {
+                unsigned int cp = 0;
+                if (ParseHex4(p, &cp)) {
+                    p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                        unsigned int low = 0;
+                        if (ParseHex4(p + 2, &low) && low >= 0xDC00 && low <= 0xDFFF) {
+                            p += 6;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        }
+                    }
+                    size_t wrote = EncodeUtf8Codepoint(cp, outBuf + n, cap - 1 - n);
+                    if (wrote == 0) break;
+                    n += wrote;
+                }
+            } else if (esc == 'n') {
+                outBuf[n++] = '\n';
+            } else if (esc == 'r') {
+                outBuf[n++] = '\r';
+            } else if (esc == 't') {
+                outBuf[n++] = '\t';
+            } else if (esc == 'b') {
+                outBuf[n++] = '\b';
+            } else if (esc == 'f') {
+                outBuf[n++] = '\f';
+            } else {
+                outBuf[n++] = esc;
+            }
+        } else {
+            outBuf[n++] = *p++;
+        }
     }
     outBuf[n] = '\0';
     return (n > 0);
@@ -288,6 +428,12 @@ static BOOL WinLocationGetCoords(double* outLat, double* outLon) {
     if (SUCCEEDED(CoCreateInstance(&CLSID_Location, NULL, CLSCTX_INPROC_SERVER, &IID_ILocation, (void**)&pLoc)) && pLoc) {
         IID reportTypes[1] = { IID_ILatLongReport };
         ILocation_RequestPermissions(pLoc, NULL, reportTypes, 1, FALSE);
+        LOCATION_REPORT_STATUS status = REPORT_INITIALIZING;
+        for (int tries = 0; tries < 12; tries++) {
+            if (FAILED(ILocation_GetReportStatus(pLoc, &IID_ILatLongReport, &status))) break;
+            if (status != REPORT_INITIALIZING) break;
+            Sleep(250);
+        }
         ILocationReport* pRep = NULL;
         if (SUCCEEDED(ILocation_GetReport(pLoc, &IID_ILatLongReport, &pRep)) && pRep) {
             ILatLongReport* pLL = NULL;
@@ -344,20 +490,32 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
         if (WinLocationGetCoords(&gla, &glo)) {
             lat = gla;
             lon = glo;
-            g_gpsLat = gla;
-            g_gpsLon = glo;
             ReverseGeocodeWin(gla, glo, cityW, 64);
             if (!cityW[0]) wcscpy(cityW, L"精准定位");
+            EnterCriticalSection(&g_wxLock);
+            g_gpsLat = gla;
+            g_gpsLon = glo;
             wcsncpy(g_gpsName, cityW, 63);
             g_gpsName[63] = L'\0';
-            gotCoords = TRUE;
-        } else if (g_gpsLat != 0.0 || g_gpsLon != 0.0) {
-            lat = g_gpsLat;
-            lon = g_gpsLon;
-            wcscpy(cityW, g_gpsName[0] ? g_gpsName : L"精准定位");
+            LeaveCriticalSection(&g_wxLock);
             gotCoords = TRUE;
         } else {
-            effMode = 0; /* Fallback gracefully to Auto IP */
+            double cachedLat = 0.0, cachedLon = 0.0;
+            wchar_t cachedName[64] = L"";
+            EnterCriticalSection(&g_wxLock);
+            cachedLat = g_gpsLat;
+            cachedLon = g_gpsLon;
+            wcsncpy(cachedName, g_gpsName, 63);
+            cachedName[63] = L'\0';
+            LeaveCriticalSection(&g_wxLock);
+            if (cachedLat != 0.0 || cachedLon != 0.0) {
+                lat = cachedLat;
+                lon = cachedLon;
+                wcscpy(cityW, cachedName[0] ? cachedName : L"精准定位");
+                gotCoords = TRUE;
+            } else {
+                effMode = 0; /* Fallback gracefully to Auto IP */
+            }
         }
     }
 
@@ -391,7 +549,7 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
             lat = g_cityDb[0].lat;
             lon = g_cityDb[0].lon;
         }
-    } else {
+    } else if (effMode == 1) {
         wcsncpy(cityW, manualN, 63);
         cityW[63] = L'\0';
         lat = manualLa;
@@ -408,8 +566,8 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
     BOOL wxOk = FALSE;
     wchar_t resultW[160] = L"";
     if (WinHttpGetUtf8(L"api.open-meteo.com", wxPath, buf, sizeof(buf))) {
-        const char* curSec = strstr(buf, "\"current\"");
-        const char* daySec = strstr(buf, "\"daily\"");
+        const char* curSec = JsonFindKey(buf, "current");
+        const char* daySec = JsonFindKey(buf, "daily");
         double temp = 0, wcode = 2, tmin = 0, tmax = 0;
         if (curSec && JsonGetNumberAfter(curSec, "temperature_2m", &temp)) {
             JsonGetNumberAfter(curSec, "weather_code", &wcode);
@@ -419,37 +577,38 @@ static DWORD WINAPI WeatherWorkerThread(LPVOID param) {
             wchar_t prefW[80];
             if (effMode == 2) {
                 if (wcscmp(cityW, L"精准定位") == 0) wcscpy(prefW, L"精准定位");
-                else swprintf(prefW, 80, L"精准 · %s", cityW);
+                else swprintf(prefW, 80, L"精准 · %ls", cityW);
             } else if (effMode == 0) {
-                swprintf(prefW, 80, L"自动 · %s", cityW);
+                swprintf(prefW, 80, L"自动 · %ls", cityW);
             } else {
                 wcsncpy(prefW, cityW, 79);
                 prefW[79] = L'\0';
             }
             if (hasRange) {
-                swprintf(resultW, 160, L"%s · %s %d°C  %d°/%d°",
+                swprintf(resultW, 160, L"%ls · %ls %d°C  %d°/%d°",
                          prefW, cond, (int)llround(temp), (int)llround(tmin), (int)llround(tmax));
             } else {
-                swprintf(resultW, 160, L"%s · %s %d°C", prefW, cond, (int)llround(temp));
+                swprintf(resultW, 160, L"%ls · %ls %d°C", prefW, cond, (int)llround(temp));
             }
             wxOk = TRUE;
         }
     }
 
+    HWND hwndTarget = NULL;
     EnterCriticalSection(&g_wxLock);
     if (mySeq == g_wxReqSeq) {
         if (wxOk) {
             wcsncpy(g_weatherText, resultW, 159);
             g_weatherText[159] = L'\0';
         } else if (!g_weatherText[0]) {
-            swprintf(g_weatherText, 160, L"%s · 离线", cityW);
+            swprintf(g_weatherText, 160, L"%ls · 离线", cityW);
         }
         g_locStatusText[0] = L'\0';
     }
+    hwndTarget = g_hwnd;
     LeaveCriticalSection(&g_wxLock);
 
-    if (wxOk) SavePrefs();
-    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_WX_UPDATE, 0, 0);
+    if (hwndTarget) PostMessageW(hwndTarget, WM_APP_WX_UPDATE, wxOk ? 1 : 0, 0);
     return 0;
 }
 
@@ -516,7 +675,7 @@ static void ToggleFullscreen(HWND hwnd) {
     if (!g_fullscreen) {
         g_prevStyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
         GetWindowPlacement(hwnd, &g_prevPlacement);
-        MONITORINFO mi = { sizeof(mi) };
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
         if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, (g_prevStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
             SetWindowPos(hwnd, g_topMost ? HWND_TOPMOST : HWND_TOP,
@@ -540,6 +699,17 @@ static void ToggleFullscreen(HWND hwnd) {
 static void ApplyTopMost(HWND hwnd) {
     SetWindowPos(hwnd, g_topMost ? HWND_TOPMOST : HWND_NOTOPMOST,
                  0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void TogglePowerSave(void) {
+    if (g_powerSave) {
+        g_powerSave = FALSE;
+    } else if (g_autoNight == 0 && g_themeIdx == 3) {
+        g_themeIdx = 2;
+        SavePrefs();
+    } else {
+        g_powerSave = TRUE;
+    }
 }
 
 static void StartPomodoro(int minutes, BOOL isBreak) {
@@ -622,7 +792,7 @@ static void CpFillListBox(HWND hDlg) {
     SendMessageW(hList, LB_RESETCONTENT, 0, 0);
     for (int i = 0; i < g_cpMatchCount; i++) {
         wchar_t row[200];
-        swprintf(row, 200, L"%s  (%s · %s)", g_cpMatches[i].name, g_cpMatches[i].sub,
+        swprintf(row, 200, L"%ls  (%ls · %ls)", g_cpMatches[i].name, g_cpMatches[i].sub,
                  g_cpMatches[i].online ? L"在线" : L"内置");
         SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)row);
     }
@@ -640,7 +810,7 @@ static void CpRunLocalSearch(HWND hDlg) {
         if (WcsContainsI(g_cityDb[i].city, q) || WcsContainsI(g_cityDb[i].admin, q) || WcsContainsI(g_cityDb[i].country, q)) {
             SearchMatch* m = &g_cpMatches[g_cpMatchCount++];
             wcsncpy(m->name, g_cityDb[i].city, 63); m->name[63] = L'\0';
-            swprintf(m->sub, 96, L"%s · %s", g_cityDb[i].country, g_cityDb[i].admin);
+            swprintf(m->sub, 96, L"%ls · %ls", g_cityDb[i].country, g_cityDb[i].admin);
             m->lat = g_cityDb[i].lat;
             m->lon = g_cityDb[i].lon;
             m->online = FALSE;
@@ -673,43 +843,46 @@ static DWORD WINAPI GeoSearchWorker(LPVOID param) {
     MultiByteToWideChar(CP_UTF8, 0, enc, -1, encW, 384);
 
     wchar_t path[512];
-    swprintf(path, 512, L"/v1/search?name=%s&count=6&language=zh&format=json", encW);
+    swprintf(path, 512, L"/v1/search?name=%ls&count=6&language=zh&format=json", encW);
 
     char buf[16384];
     if (WinHttpGetUtf8(L"geocoding-api.open-meteo.com", path, buf, sizeof(buf))) {
-        const char* p = strstr(buf, "\"results\"");
-        if (p) p = strchr(p, '[');
-        while (p && res->count < 6) {
-            const char* obj = strchr(p, '{');
-            if (!obj) break;
-            const char* end = strchr(obj, '}');
-            if (!end) break;
-            size_t len = (size_t)(end - obj + 1);
-            if (len < 2048) {
-                char slice[2048];
-                memcpy(slice, obj, len);
-                slice[len] = '\0';
-                char nameA[96] = "", countryA[96] = "", adminA[96] = "";
-                double la = 0, lo = 0;
-                if (JsonGetString(slice, "name", nameA, sizeof(nameA)) &&
-                    JsonGetNumberAfter(slice, "latitude", &la) &&
-                    JsonGetNumberAfter(slice, "longitude", &lo)) {
-                    JsonGetString(slice, "country", countryA, sizeof(countryA));
-                    JsonGetString(slice, "admin1", adminA, sizeof(adminA));
-                    SearchMatch* m = &res->items[res->count++];
-                    MultiByteToWideChar(CP_UTF8, 0, nameA, -1, m->name, 64);
-                    wchar_t coW[48] = L"", adW[48] = L"";
-                    if (countryA[0]) MultiByteToWideChar(CP_UTF8, 0, countryA, -1, coW, 48);
-                    if (adminA[0]) MultiByteToWideChar(CP_UTF8, 0, adminA, -1, adW, 48);
-                    if (coW[0] && adW[0] && wcscmp(adW, m->name) != 0) swprintf(m->sub, 96, L"%s · %s", coW, adW);
-                    else if (coW[0]) wcsncpy(m->sub, coW, 95);
-                    else wcscpy(m->sub, L"全球地区");
-                    m->lat = la;
-                    m->lon = lo;
-                    m->online = TRUE;
+        const char* p = JsonFindKey(buf, "results");
+        if (p && *p == '[') {
+            p++;
+            while (*p && res->count < 6) {
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+                if (*p == ']' || *p != '{') break;
+                const char* obj = p;
+                const char* end = strchr(obj, '}');
+                if (!end) break;
+                size_t len = (size_t)(end - obj + 1);
+                if (len < 2048) {
+                    char slice[2048];
+                    memcpy(slice, obj, len);
+                    slice[len] = '\0';
+                    char nameA[96] = "", countryA[96] = "", adminA[96] = "";
+                    double la = 0, lo = 0;
+                    if (JsonGetString(slice, "name", nameA, sizeof(nameA)) &&
+                        JsonGetNumberAfter(slice, "latitude", &la) &&
+                        JsonGetNumberAfter(slice, "longitude", &lo)) {
+                        JsonGetString(slice, "country", countryA, sizeof(countryA));
+                        JsonGetString(slice, "admin1", adminA, sizeof(adminA));
+                        SearchMatch* m = &res->items[res->count++];
+                        MultiByteToWideChar(CP_UTF8, 0, nameA, -1, m->name, 64);
+                        wchar_t coW[48] = L"", adW[48] = L"";
+                        if (countryA[0]) MultiByteToWideChar(CP_UTF8, 0, countryA, -1, coW, 48);
+                        if (adminA[0]) MultiByteToWideChar(CP_UTF8, 0, adminA, -1, adW, 48);
+                        if (coW[0] && adW[0] && wcscmp(adW, m->name) != 0) swprintf(m->sub, 96, L"%ls · %ls", coW, adW);
+                        else if (coW[0]) wcsncpy(m->sub, coW, 95);
+                        else wcscpy(m->sub, L"全球地区");
+                        m->lat = la;
+                        m->lon = lo;
+                        m->online = TRUE;
+                    }
                 }
+                p = end + 1;
             }
-            p = end + 1;
         }
     }
 
@@ -809,6 +982,39 @@ static void ApplyManualCityWin(const wchar_t* name, double lat, double lon) {
     if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
+static void CpConfirmSelection(HWND hwnd) {
+    int lbSel = (int)SendMessageW(GetDlgItem(hwnd, IDC_CP_LIST), LB_GETCURSEL, 0, 0);
+    if (lbSel >= 0 && lbSel < g_cpMatchCount) {
+        ApplyManualCityWin(g_cpMatches[lbSel].name, g_cpMatches[lbSel].lat, g_cpMatches[lbSel].lon);
+    } else {
+        HWND hCi = GetDlgItem(hwnd, IDC_CP_CITY);
+        int ciSel = (int)SendMessageW(hCi, CB_GETCURSEL, 0, 0);
+        if (ciSel >= 0) {
+            int dbIdx = (int)SendMessageW(hCi, CB_GETITEMDATA, (WPARAM)ciSel, 0);
+            if (dbIdx >= 0 && dbIdx < CITY_DB_COUNT) {
+                ApplyManualCityWin(g_cityDb[dbIdx].city, g_cityDb[dbIdx].lat, g_cityDb[dbIdx].lon);
+            }
+        }
+    }
+    DestroyWindow(hwnd);
+}
+
+static void ClampPopupToMonitor(HWND parent, int w, int h, int* outX, int* outY) {
+    RECT pr;
+    GetWindowRect(parent, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
+        if (y + h > mi.rcWork.bottom) y = mi.rcWork.bottom - h;
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (y < mi.rcWork.top) y = mi.rcWork.top;
+    }
+    *outX = x;
+    *outY = y;
+}
+
 static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
@@ -816,11 +1022,11 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
             HWND h;
             h = CreateWindowW(L"BUTTON", g_locMode == 2 ? L"✓ 精准定位（系统区县坐标）" : L"精准定位（系统区县坐标）",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 14, 210, 34, hwnd, (HMENU)IDC_CP_GPS, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 16, 14, 210, 34, hwnd, (HMENU)IDC_CP_GPS, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", g_locMode == 0 ? L"✓ 自动定位（IP 归属地）" : L"自动定位（IP 归属地）",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 234, 14, 210, 34, hwnd, (HMENU)IDC_CP_AUTO, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 234, 14, 210, 34, hwnd, (HMENU)IDC_CP_AUTO, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"STATIC", L"全球城市 / 区县搜索（支持中英文，双击结果立即生效）：",
@@ -828,39 +1034,39 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 82, 330, 28, hwnd, (HMENU)IDC_CP_SEARCH, NULL, NULL);
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 16, 82, 330, 28, hwnd, (HMENU)IDC_CP_SEARCH, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", L"联网搜索",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 354, 81, 90, 30, hwnd, (HMENU)IDC_CP_SEARCHBT, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 354, 81, 90, 30, hwnd, (HMENU)IDC_CP_SEARCHBT, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 16, 118, 428, 126, hwnd, (HMENU)IDC_CP_LIST, NULL, NULL);
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY, 16, 118, 428, 126, hwnd, (HMENU)IDC_CP_LIST, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"STATIC", L"或通过三级联动选择（国家/地区 → 省/州 → 城市）：",
                               WS_CHILD | WS_VISIBLE, 16, 254, 428, 20, hwnd, NULL, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
-            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                               16, 280, 136, 220, hwnd, (HMENU)IDC_CP_COUNTRY, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
-            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                               160, 280, 136, 220, hwnd, (HMENU)IDC_CP_ADMIN, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
-            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            h = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                               304, 280, 140, 220, hwnd, (HMENU)IDC_CP_CITY, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", L"确认选择",
-                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 240, 330, 100, 34, hwnd, (HMENU)IDC_CP_OK, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 240, 330, 100, 34, hwnd, (HMENU)IDC_CP_OK, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", L"取消",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 348, 330, 96, 34, hwnd, (HMENU)IDC_CP_CANCEL, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 348, 330, 96, 34, hwnd, (HMENU)IDC_CP_CANCEL, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_cpFont, TRUE);
 
             CpInitCombos(hwnd);
@@ -906,6 +1112,7 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 DestroyWindow(hwnd);
                 return 0;
             } else if (id == IDC_CP_SEARCH && code == EN_CHANGE) {
+                InterlockedIncrement(&g_cpSearchSeq);
                 CpRunLocalSearch(hwnd);
                 return 0;
             } else if (id == IDC_CP_SEARCHBT) {
@@ -924,28 +1131,25 @@ static LRESULT CALLBACK CityPickerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             } else if (id == IDC_CP_ADMIN && code == CBN_SELCHANGE) {
                 CpSyncCities(hwnd);
                 return 0;
-            } else if (id == IDC_CP_OK) {
-                int lbSel = (int)SendMessageW(GetDlgItem(hwnd, IDC_CP_LIST), LB_GETCURSEL, 0, 0);
-                if (lbSel >= 0 && lbSel < g_cpMatchCount) {
-                    ApplyManualCityWin(g_cpMatches[lbSel].name, g_cpMatches[lbSel].lat, g_cpMatches[lbSel].lon);
+            } else if (id == IDOK) {
+                if (GetFocus() == GetDlgItem(hwnd, IDC_CP_SEARCH)) {
+                    CpTriggerOnlineSearch(hwnd);
                 } else {
-                    HWND hCi = GetDlgItem(hwnd, IDC_CP_CITY);
-                    int ciSel = (int)SendMessageW(hCi, CB_GETCURSEL, 0, 0);
-                    if (ciSel >= 0) {
-                        int dbIdx = (int)SendMessageW(hCi, CB_GETITEMDATA, (WPARAM)ciSel, 0);
-                        if (dbIdx >= 0 && dbIdx < CITY_DB_COUNT) {
-                            ApplyManualCityWin(g_cityDb[dbIdx].city, g_cityDb[dbIdx].lat, g_cityDb[dbIdx].lon);
-                        }
-                    }
+                    CpConfirmSelection(hwnd);
                 }
-                DestroyWindow(hwnd);
                 return 0;
-            } else if (id == IDC_CP_CANCEL) {
+            } else if (id == IDC_CP_OK) {
+                CpConfirmSelection(hwnd);
+                return 0;
+            } else if (id == IDC_CP_CANCEL || id == IDCANCEL) {
                 DestroyWindow(hwnd);
                 return 0;
             }
             break;
         }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
             if (g_cpFont) { DeleteObject(g_cpFont); g_cpFont = NULL; }
             g_cpWnd = NULL;
@@ -961,7 +1165,7 @@ static void OpenCityPickerWindow(HWND parent) {
     }
     static BOOL registered = FALSE;
     if (!registered) {
-        WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+        WNDCLASSEXW wc = { .cbSize = sizeof(WNDCLASSEXW) };
         wc.lpfnWndProc = CityPickerProc;
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -970,16 +1174,19 @@ static void OpenCityPickerWindow(HWND parent) {
         RegisterClassExW(&wc);
         registered = TRUE;
     }
-    RECT pr;
-    GetWindowRect(parent, &pr);
-    int w = 476, h = 415;
-    int x = pr.left + ((pr.right - pr.left) - w) / 2;
-    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0);
+    RECT adj = { 0, 0, 460, 380 };
+    AdjustWindowRectEx(&adj, style, FALSE, exStyle);
+    int w = adj.right - adj.left;
+    int h = adj.bottom - adj.top;
+    int x = 0, y = 0;
+    ClampPopupToMonitor(parent, w, h, &x, &y);
     g_cpWnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0),
+        exStyle,
         L"ChenxiCityPickerClass",
-        L"选择天气地区 · 晨夕时钟 v2.4.0",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        L"选择天气地区 · 晨夕时钟 v2.4.2",
+        style,
         x, y, w, h,
         parent, NULL, GetModuleHandleW(NULL), NULL
     );
@@ -1006,22 +1213,22 @@ static LRESULT CALLBACK GpsPromptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", L"不了，谢谢",
-                              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 188, 122, 100, 34, hwnd, (HMENU)IDC_GPS_DECLINE, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 188, 122, 100, 34, hwnd, (HMENU)IDC_GPS_DECLINE, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
 
             h = CreateWindowW(L"BUTTON", L"继续",
-                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 298, 122, 92, 34, hwnd, (HMENU)IDC_GPS_CONT, NULL, NULL);
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 298, 122, 92, 34, hwnd, (HMENU)IDC_GPS_CONT, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)g_gpsFont, TRUE);
             return 0;
         }
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
-            if (id == IDC_GPS_DECLINE) {
+            if (id == IDC_GPS_DECLINE || id == IDCANCEL) {
                 g_gpsPrompted = TRUE;
                 SavePrefs();
                 DestroyWindow(hwnd);
                 return 0;
-            } else if (id == IDC_GPS_CONT) {
+            } else if (id == IDC_GPS_CONT || id == IDOK) {
                 g_gpsPrompted = TRUE;
                 g_locMode = 2;
                 g_autoIp = FALSE;
@@ -1032,6 +1239,11 @@ static LRESULT CALLBACK GpsPromptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             break;
         }
+        case WM_CLOSE:
+            g_gpsPrompted = TRUE;
+            SavePrefs();
+            DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
             if (g_gpsFont) { DeleteObject(g_gpsFont); g_gpsFont = NULL; }
             g_gpsPromptWnd = NULL;
@@ -1044,7 +1256,7 @@ static void OpenGpsPromptWindow(HWND parent) {
     if (g_gpsPromptWnd && IsWindow(g_gpsPromptWnd)) return;
     static BOOL reg = FALSE;
     if (!reg) {
-        WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+        WNDCLASSEXW wc = { .cbSize = sizeof(WNDCLASSEXW) };
         wc.lpfnWndProc = GpsPromptProc;
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -1053,16 +1265,19 @@ static void OpenGpsPromptWindow(HWND parent) {
         RegisterClassExW(&wc);
         reg = TRUE;
     }
-    RECT pr;
-    GetWindowRect(parent, &pr);
-    int w = 426, h = 212;
-    int x = pr.left + ((pr.right - pr.left) - w) / 2;
-    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    DWORD exStyle = WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0);
+    RECT adj = { 0, 0, 410, 172 };
+    AdjustWindowRectEx(&adj, style, FALSE, exStyle);
+    int w = adj.right - adj.left;
+    int h = adj.bottom - adj.top;
+    int x = 0, y = 0;
+    ClampPopupToMonitor(parent, w, h, &x, &y);
     g_gpsPromptWnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | (g_topMost ? WS_EX_TOPMOST : 0),
+        exStyle,
         L"ChenxiGpsPromptClass",
         L"使用更精准的位置同步天气",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        style,
         x, y, w, h,
         parent, NULL, GetModuleHandleW(NULL), NULL
     );
@@ -1075,7 +1290,7 @@ static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     HMENU hCity = CreatePopupMenu();
 
     AppendMenuW(hMenu, MF_STRING | (g_fullscreen ? MF_CHECKED : 0), IDM_FULLSCREEN, L"一键全屏 (F11 / 双击)");
-    AppendMenuW(hMenu, MF_STRING | (g_powerSave ? MF_CHECKED : 0), IDM_POWERSAVE, L"纯黑省电模式 (P)");
+    AppendMenuW(hMenu, MF_STRING | ((g_powerSave || (g_autoNight == 0 && g_themeIdx == 3)) ? MF_CHECKED : 0), IDM_POWERSAVE, L"纯黑省电模式 (P)");
     AppendMenuW(hMenu, MF_STRING | (g_topMost ? MF_CHECKED : 0), IDM_TOPMOST, L"窗口置顶 (T)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
 
@@ -1105,7 +1320,7 @@ static void ShowContextMenuAt(HWND hwnd, int x, int y) {
     AppendMenuW(hCity, MF_STRING | (g_locMode == 2 ? MF_CHECKED : 0), IDM_CITY_GPS, L"精准定位（系统区县坐标）");
     AppendMenuW(hCity, MF_STRING | (g_locMode == 0 ? MF_CHECKED : 0), IDM_CITY_AUTO, L"自动定位（IP 归属地）");
     wchar_t pickLbl[128];
-    if (g_locMode == 1) swprintf(pickLbl, 128, L"选择地区 / 全球搜索…（当前：%s）", g_manualName);
+    if (g_locMode == 1) swprintf(pickLbl, 128, L"选择地区 / 全球搜索…（当前：%ls）", g_manualName);
     else wcscpy(pickLbl, L"选择地区 / 全球搜索…");
     AppendMenuW(hCity, MF_STRING | (g_locMode == 1 ? MF_CHECKED : 0), IDM_CITY_PICKER, pickLbl);
     AppendMenuW(hCity, MF_SEPARATOR, 0, NULL);
@@ -1214,23 +1429,28 @@ static void RenderClock(HWND hwnd, HDC hdc) {
     wchar_t secBuf[8];
     swprintf(secBuf, 8, L"%02d", st.wSecond);
 
-    SelectObject(memDC, fMain);
+    HFONT oldFont = (HFONT)SelectObject(memDC, fMain);
     SIZE szHM = {0, 0};
     GetTextExtentPoint32W(memDC, hmBuf, (int)wcslen(hmBuf), &szHM);
 
     SelectObject(memDC, fSec);
     SIZE szSec = {0, 0};
+    SIZE szPeriod = {0, 0};
     if (g_showSeconds) GetTextExtentPoint32W(memDC, secBuf, (int)wcslen(secBuf), &szSec);
+    if (!g_use24h) GetTextExtentPoint32W(memDC, period, (int)wcslen(period), &szPeriod);
 
-    int gap = g_showSeconds ? (int)(secFontH * 0.30) : 0;
-    int totalTimeW = szHM.cx + gap + szSec.cx;
+    int sideW = 0;
+    if (g_showSeconds && szSec.cx > sideW) sideW = szSec.cx;
+    if (!g_use24h && szPeriod.cx > sideW) sideW = szPeriod.cx;
+    int gap = (g_showSeconds || !g_use24h) ? (int)(secFontH * 0.30) : 0;
+    int totalTimeW = szHM.cx + gap + sideW;
     int timeLeft = cx - totalTimeW / 2;
     int timeTop = cy - szHM.cy / 2 - (int)(h * 0.04);
 
     /* Date + Weekday */
     static const wchar_t* wkNames[7] = { L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六" };
     wchar_t dateBuf[64];
-    swprintf(dateBuf, 64, L"%04d 年 %02d 月 %02d 日   %s", st.wYear, st.wMonth, st.wDay, wkNames[st.wDayOfWeek % 7]);
+    swprintf(dateBuf, 64, L"%04d 年 %02d 月 %02d 日   %ls", st.wYear, st.wMonth, st.wDay, wkNames[st.wDayOfWeek % 7]);
     SelectObject(memDC, fDate);
     SetTextColor(memDC, col.secondary);
     RECT rDate = { 0, timeTop - dateFontH - 18, w, timeTop - 6 };
@@ -1285,7 +1505,7 @@ static void RenderClock(HWND hwnd, HDC hdc) {
         }
         ULONGLONG totalSec = (rem + 999) / 1000;
         wchar_t pomoBuf[64];
-        swprintf(pomoBuf, 64, L"%s %02llu:%02llu%s",
+        swprintf(pomoBuf, 64, L"%ls %02llu:%02llu%ls",
                  g_pomoIsBreak ? L"休息" : L"专注",
                  totalSec / 60, totalSec % 60,
                  g_pomoRunning ? L"" : L" · 已暂停");
@@ -1354,6 +1574,7 @@ static void RenderClock(HWND hwnd, HDC hdc) {
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
 
+    SelectObject(memDC, oldFont);
     SelectObject(memDC, oldBmp);
     DeleteObject(memBmp);
     DeleteDC(memDC);
@@ -1408,6 +1629,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_APP_WX_UPDATE:
+            if (wParam != 0) SavePrefs();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
 
@@ -1421,6 +1643,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_ERASEBKGND:
             return 1;
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt;
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+                    if (PtInRect(&g_weatherRect, pt) || PtInRect(&g_creditRect, pt)) {
+                        SetCursor(LoadCursorW(NULL, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+            }
+            break;
+        }
 
         case WM_LBUTTONDBLCLK:
             ToggleFullscreen(hwnd);
@@ -1449,7 +1684,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (wParam == VK_ESCAPE && g_fullscreen) {
                 ToggleFullscreen(hwnd);
             } else if (wParam == 'P') {
-                g_powerSave = !g_powerSave;
+                TogglePowerSave();
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (wParam == 'T') {
                 g_topMost = !g_topMost;
@@ -1477,7 +1712,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 OpenCityPickerWindow(hwnd);
             } else switch (id) {
                 case IDM_FULLSCREEN:    ToggleFullscreen(hwnd); break;
-                case IDM_POWERSAVE:     g_powerSave = !g_powerSave; break;
+                case IDM_POWERSAVE:     TogglePowerSave(); break;
                 case IDM_TOPMOST:       g_topMost = !g_topMost; ApplyTopMost(hwnd); break;
                 case IDM_FMT24:         g_use24h = !g_use24h; SavePrefs(); break;
                 case IDM_SECONDS:       g_showSeconds = !g_showSeconds; SavePrefs(); break;
@@ -1486,7 +1721,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 case IDM_THEME_PAPER:   g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 0; SavePrefs(); break;
                 case IDM_THEME_CELADON: g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 1; SavePrefs(); break;
                 case IDM_THEME_DUSK:    g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 2; SavePrefs(); break;
-                case IDM_THEME_OLED:    g_autoNight = 0; g_powerSave = TRUE;  g_themeIdx = 3; SavePrefs(); break;
+                case IDM_THEME_OLED:    g_autoNight = 0; g_powerSave = FALSE; g_themeIdx = 3; SavePrefs(); break;
                 case IDM_AUTO_DUSK:     g_autoNight = 1; g_powerSave = FALSE; SavePrefs(); break;
                 case IDM_AUTO_OLED:     g_autoNight = 2; g_powerSave = FALSE; SavePrefs(); break;
                 case IDM_POMO_25:       StartPomodoro(25, FALSE); break;
@@ -1506,7 +1741,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_CLOCK);
             KillTimer(hwnd, TIMER_WEATHER);
+            KillTimer(hwnd, TIMER_GPS_PROMPT);
             SavePrefs();
+            EnterCriticalSection(&g_wxLock);
+            g_hwnd = NULL;
+            LeaveCriticalSection(&g_wxLock);
             PostQuitMessage(0);
             return 0;
     }
@@ -1520,7 +1759,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
     InitializeCriticalSection(&g_wxLock);
     LoadPrefs();
 
-    WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+    WNDCLASSEXW wc = { .cbSize = sizeof(WNDCLASSEXW) };
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
@@ -1543,9 +1782,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPWSTR lpCmd, int nSho
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        if ((g_cpWnd && IsWindow(g_cpWnd) && IsDialogMessageW(g_cpWnd, &msg)) ||
+            (g_gpsPromptWnd && IsWindow(g_gpsPromptWnd) && IsDialogMessageW(g_gpsPromptWnd, &msg))) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    DeleteCriticalSection(&g_wxLock);
     return (int)msg.wParam;
 }

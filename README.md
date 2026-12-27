@@ -6,13 +6,13 @@
 
 ---
 
-## 直接体验与下载（v2.4.1）
+## 直接体验与下载（v2.4.2）
 
 | 平台 | 体验 / 下载链接 | 说明 |
 | --- | --- | --- |
 | **网页版 (Web)** | [在线体验晨夕时钟](https://www.ilyk.top/tools/time/) | 无需安装，浏览器直接打开即用（源码见 [`web/index.html`](web/index.html)） |
-| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.1/ChenxiClock_Native.apk) | 纯原生 Java（约 89 KB），支持 Android 7.0+（含安卓 9） |
-| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.1/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 509 KB），支持 Win 7/8/10/11 |
+| **Android (APK)** | [下载 ChenxiClock_Native.apk](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.1/ChenxiClock_Native.apk) | v2.4.1 纯原生 Java（约 89 KB），支持 Android 7.0+（含安卓 9） |
+| **Windows (EXE)** | [下载 ChenxiClock_Windows.exe](https://github.com/iLyktop/ChenxiClock/releases/download/v2.4.2/ChenxiClock_Windows.exe) | 纯 Win32 x64 单文件免安装（约 528 KB），支持 Win 7/8/10/11 |
 
 👉 查看全部版本：[GitHub Releases](https://github.com/iLyktop/ChenxiClock/releases)
 
@@ -62,6 +62,14 @@ windows/   纯原生 Win32 C 源码与图标资源（使用 x86_64-w64-mingw32-g
 
 
 ## 更新日志
+
+### v2.4.2（Windows 版乱码紧急修复与多项 Bug 修复）
+- **修复中文乱码与搜索 URL 截断**：MinGW-w64 ISO C 的 `swprintf` 中 `%s` 会按窄字符解析 `wchar_t*`，导致星期、天气前缀、天气描述、番茄钟文字乱码以及全球搜索 URL 截断；全部改为可移植的 `%ls`。
+- **修复精准定位被手动城市覆盖的严重 Bug**：`WeatherWorkerThread` 中 `else` 改为 `else if (effMode == 1)`，避免系统 GPS 定位成功后坐标和城市名被手动城市覆盖。
+- **修复线程安全与注册表缓存**：完善 `RegReadWStr` 类型/边界校验与空终止，持久化 `gpsLat`/`gpsLon`，自动清理升级前可能残留的乱码 `cachedWeather`；`g_gps*` 与 `g_hwnd` 加锁保护，`SavePrefs()` 移回 UI 线程执行。
+- **修复 JSON 解析与 Unicode 转义**：严格匹配 `"key":` 防止字符串值误匹配键名；完整支持 `\uXXXX` 与 UTF-16 代理对转义为 UTF-8；限制搜索结果数组在 `]` 处停止。
+- **修复 Windows 位置服务冷启动**：轮询 `ILocation_GetReportStatus` 等待 `REPORT_INITIALIZING` 完成，减少首次精准定位失败概率。
+- **修复界面与弹窗细节**：`P` 快捷键/菜单可正确退出纯黑主题；12 小时制关闭秒数时准确测量 `AM`/`PM` 宽度；恢复 `memDC` 原始字体；可点击文字显示手型光标；弹窗增加 `WS_TABSTOP`、`IsDialogMessageW`、回车搜索/确认、`Esc`/`WM_CLOSE`、`AdjustWindowRectEx` 精确尺寸与多屏工作区边界钳制；搜索输入变化时自动递增序列号忽略过期异步结果。
 
 ### v2.4.0（三端同步：精准区县定位 + 友好权限引导弹窗）
 - **友好前置弹窗**：首次打开弹出柔和说明弹窗「使用更精准的位置同步天气」，提供 **「不了，谢谢」** 与 **「继续」** 两个按钮；只有点击「继续」才向系统申请位置权限，拒绝后平滑回退至 IP 自动定位，不打扰用户。
